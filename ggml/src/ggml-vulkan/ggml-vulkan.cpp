@@ -20610,6 +20610,15 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     }
 }
 
+// Resets the submitted events, so that they can be recorded again. No command may still use them.
+static void ggml_vk_event_recycle(const vk_device& device, vk_event * vkev) {
+    for (auto& event : vkev->events_submitted) {
+        device->device.resetEvent(event);
+    }
+    vkev->events_free.insert(vkev->events_free.end(), vkev->events_submitted.begin(), vkev->events_submitted.end());
+    vkev->events_submitted.clear();
+}
+
 static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     VK_LOG_DEBUG("ggml_backend_vk_event_record(backend=" << backend << ", event=" << event << ")");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -20621,6 +20630,17 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
     auto* cmd_buf = compute_ctx->s->buffer; // retrieve pointer before it gets reset
 
     if (vkev->has_event) {
+        // Without event_synchronize calls, reuse the older events here. Their waits were submitted before the last record signaled the semaphore.
+        if (!vkev->events_submitted.empty() && !ctx->device->device_lost) {
+            try {
+                if (ctx->device->device.getSemaphoreCounterValue(vkev->tl_semaphore.s) >= vkev->tl_semaphore.value) {
+                    ggml_vk_event_recycle(ctx->device, vkev);
+                }
+            } catch (vk::DeviceLostError &) {
+                ggml_vk_set_device_lost(ctx->device);
+            }
+        }
+
         // Move existing event into submitted
         vkev->events_submitted.push_back(vkev->event);
     }
@@ -21745,11 +21765,7 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
         VK_CHECK(device->device.waitSemaphores(swi, UINT64_MAX), "event_synchronize", device);
 
         // Reset and move submitted events
-        for (auto& event : vkev->events_submitted) {
-            device->device.resetEvent(event);
-        }
-        vkev->events_free.insert(vkev->events_free.end(), vkev->events_submitted.begin(), vkev->events_submitted.end());
-        vkev->events_submitted.clear();
+        ggml_vk_event_recycle(device, vkev);
 
         // Finished using current command buffer so we flag for reuse
         if (vkev->cmd_buffer) {
