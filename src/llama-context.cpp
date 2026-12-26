@@ -954,6 +954,11 @@ std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_r
 
 // what sched_shared_parent needs of each of the two contexts
 bool llama_context::sched_shareable() const {
+    // the target features are queued into the DFlash context while the target still computes
+    if (model.arch == LLM_ARCH_DFLASH) {
+        return false;
+    }
+
     // also without allocations, where the MoE cache only tells what it would keep in the compute buffers
     if (moe_cache && moe_cache->borrow_size(nullptr) > 0) {
         return false;
@@ -970,7 +975,7 @@ bool llama_context::sched_shareable() const {
     return !cparams.pipeline_parallel;
 }
 
-// a context with a parent (the target of a draft context: MTP, DFlash, Eagle3, a draft model) never computes at the same
+// a context with a parent (the target of a draft context: MTP, Eagle3, a draft model) never computes at the same
 // time as it, so it can allocate its graphs in the compute buffers of the parent
 llama_context * llama_context::sched_shared_parent() const {
     llama_context * parent = ctx_parent;
@@ -2720,9 +2725,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (inject_src) {
         inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
         if (inject_backend) {
-            // wait on the host: a device-side wait would stall our queue for the whole target batch,
-            // which trips the Metal command buffer timeout on long prompts
-            ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
+            if (inject_src->n_tokens_layer_inp <= 32) {
+                // a verify pass is short, so the rows can be queued behind it
+                ggml_backend_event_wait(inject_backend, inject_src->ev_layer_inp_written.get());
+            } else {
+                // wait on the host: a device-side wait would stall our queue for the whole target batch,
+                // which trips the Metal command buffer timeout on long prompts
+                ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
+            }
         } else {
             inject_src->synchronize();
         }
@@ -2940,7 +2950,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     } while (mctx->next());
 
     if (layer_inp_dev && ev_layer_inp_written) {
+        // the event of the last batch is done, this only frees its resources
+        ggml_backend_event_synchronize(ev_layer_inp_written.get());
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
+        n_tokens_layer_inp = n_tokens_all;
     }
     if (write_h_nextn) {
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);

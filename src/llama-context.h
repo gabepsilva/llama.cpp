@@ -531,6 +531,7 @@ private:
     ggml_backend_event_ptr ev_layer_inp_written;
     ggml_backend_event_ptr ev_layer_inp_read;
     bool ev_layer_inp_read_recorded = false;
+    int64_t n_tokens_layer_inp = 0; // size of the batch that wrote the rows
 
     // device buffer with the h_nextn rows, F32 [n_embd_nextn, n_batch + n_seq_max]:
     // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s

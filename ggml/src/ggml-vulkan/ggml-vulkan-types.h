@@ -1569,6 +1569,10 @@ struct ggml_backend_vk_context {
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
+    // set instead of submit_pending if the last submit was an event record
+    // the wait for event_semaphore does not include later work of other contexts in the same queue, a fence does
+    bool event_pending {};
+    vk_semaphore event_semaphore {};
     bool almost_ready_fence_pending {};
     // Set before op_add and unset after op_rms_norm to indicate that the add should
     // write partial sums to accumulate the square of the vector components
@@ -1622,6 +1626,10 @@ struct ggml_backend_vk_context {
     std::unordered_map<const void *, std::unique_ptr<vk_cached_graph>> vk_graphs;
     uint64_t vk_graph_lookup_count = 0;
     vk_cached_graph * active_capture_graph = nullptr;
+
+    // copies of small uploads, reused after a synchronize
+    vk_buffer upload_staging;
+    size_t    upload_staging_used = 0;
     // pools of dropped captures, freed after the next synchronize
     std::vector<vk_graph_resources> vk_graphs_retired;
 
@@ -1841,7 +1849,6 @@ struct ggml_backend_vk_device_context {
     std::string name;
     std::string description;
     bool is_integrated_gpu;
-    bool host_visible_vram;
     std::string pci_bus_id;
     int op_offload_min_batch_size;
 };
