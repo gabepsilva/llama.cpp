@@ -30,7 +30,8 @@ void init_tables() {
 #endif
 
 // To negate the bytes of a word: x ^ mask if all values are odd, else (x ^ mask) + ones.
-#if defined(DATA_A_IQ3_S)
+#if defined(HALF_WEIGHTS)
+#elif defined(DATA_A_IQ3_S)
 shared uvec2 sign_masks[NUM_SIGNS];
 #else
 shared uvec4 sign_masks[NUM_SIGNS];
@@ -38,14 +39,26 @@ shared uvec4 sign_masks[NUM_SIGNS];
 
 // With 7 bits, the parity gives the last sign.
 void init_tables() {
+#if defined(HALF_WEIGHTS)
+    [[unroll]] for (uint i0 = 0; i0 < 512; i0 += BLOCK_SIZE) {
+        const uint i = i0 + gl_LocalInvocationIndex;
+        shared_words[i] = (iq_grid[IQ3S_GRID_OFFSET / 4 + i] >> 1) & 0x07070707;
+    }
+#else
     init_iq_shmem(gl_WorkGroupSize);
+#endif
     [[unroll]] for (uint i0 = 0; i0 < NUM_SIGNS; i0 += BLOCK_SIZE) {
         const uint i = i0 + gl_LocalInvocationIndex;
         if (NUM_SIGNS % BLOCK_SIZE == 0 || i < NUM_SIGNS) {
             const uint v = NUM_SIGNS == 128 ? i | ((bitCount(i) & 1) << 7) : i;
             const uvec2 b = (uvec2(v & 15, v >> 4) * 0x00204081u) & 0x01010101u;
 #if defined(DATA_A_IQ3_S)
+#if defined(HALF_WEIGHTS)
+            shared_words[512 + 2 * i] = b.x * 0xff;
+            shared_words[512 + 2 * i + 1] = b.y * 0xff;
+#else
             sign_masks[i] = b * 0xfe;
+#endif
 #else
             sign_masks[i] = uvec4(b * 0xff, b);
 #endif
@@ -55,7 +68,9 @@ void init_tables() {
 }
 
 uvec2 apply_signs(const uvec2 grid, const uint sign) {
-#if defined(DATA_A_IQ3_S)
+#if defined(HALF_WEIGHTS)
+    return grid ^ uvec2(shared_words[512 + 2 * sign], shared_words[512 + 2 * sign + 1]);
+#elif defined(DATA_A_IQ3_S)
     return grid ^ sign_masks[sign];
 #else
     const uvec4 m = sign_masks[sign];
@@ -73,3 +88,9 @@ uint odd_bytes(const uint x) {
 uvec2 zip(const uint l, const uint h) {
     return uvec2((l & 0x00ff00ff) | ((h & 0x00ff00ff) << 8), ((l >> 8) & 0x00ff00ff) | (h & 0xff00ff00));
 }
+
+#if defined(HALF_WEIGHTS)
+#define IQ3S_GRID(i) shared_words[i]
+#else
+#define IQ3S_GRID(i) iq3s_grid[i]
+#endif

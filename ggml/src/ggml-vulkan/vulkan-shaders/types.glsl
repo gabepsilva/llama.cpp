@@ -343,6 +343,7 @@ struct block_q8_x8
     ivec4 sums16[2][8]; // sums of 16 values: a byte for the low 7 bits, then a byte for the other bits
     ivec4 sums32[8];
     vec4 d[2];
+    uvec4 half_sums[8][2]; // [32 values][column]: half of the sum plus 32768
 };
 
 // K-quants

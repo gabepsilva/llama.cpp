@@ -4562,11 +4562,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
         }
 
-        // a workgroup computes 16 columns, the dispatch computes all rows of 64 columns before it starts the next columns
+        // a workgroup computes 16 or 32 columns, the dispatch computes all rows of 64 columns before it starts the next columns
+        const auto wg_cols = [](ggml_type type, bool wide) { return wide && type == GGML_TYPE_IQ3_S ? 32u : 16u; };
 #define CREATE_MAT_VEC_COLS(TYPE, NAME) \
-        for (uint32_t reordered : { 0, 1 }) \
-        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_cols[TYPE][reordered], "mul_mat_vec_" #NAME "_q8_x8_cols", mul_mat_vec_ ## NAME ## _q8_x8_cols_len, mul_mat_vec_ ## NAME ## _q8_x8_cols_data, \
-                                "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {32, 16, 1}, {128, 32, 16, 64 / 16, reordered}, 1, true, true, 32);
+        for (uint32_t reordered : { 0, 1 }) for (uint32_t wide : { 0, 1 }) \
+        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_cols[TYPE][reordered][wide], "mul_mat_vec_" #NAME "_q8_x8_cols", mul_mat_vec_ ## NAME ## _q8_x8_cols_len, mul_mat_vec_ ## NAME ## _q8_x8_cols_data, \
+                                "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {32, wg_cols(TYPE, wide), 1}, {128, 32, wg_cols(TYPE, wide), 64 / wg_cols(TYPE, wide), reordered, wide}, 1, true, true, 32);
         CREATE_MAT_VEC_COLS(GGML_TYPE_Q2_0,    q2_0)
         CREATE_MAT_VEC_COLS(GGML_TYPE_Q2_K,    q2_k)
         CREATE_MAT_VEC_COLS(GGML_TYPE_Q3_K,    q3_k)
@@ -9215,7 +9216,7 @@ static bool ggml_vk_mat_vec_supports_q8_x8(const ggml_tensor * a, const ggml_ten
 static vk_pipeline ggml_vk_mat_vec_cols_pipeline(const vk_device & device, const ggml_tensor * dst) {
     const ggml_tensor * a = dst->src[0];
     const ggml_tensor * b = dst->src[1];
-    const vk_pipeline & pipeline = device->pipeline_mul_mat_vec_cols[a->type][ggml_vk_is_reordered(a)];
+    const vk_pipeline & pipeline = device->pipeline_mul_mat_vec_cols[a->type][ggml_vk_is_reordered(a)][b->ne[1] > 24];
     if (!pipeline || b->ne[1] <= (a->type == GGML_TYPE_IQ4_XS ? 4 : mul_mat_vec_row_max_cols) || b->ne[1] > device->properties.limits.maxComputeWorkGroupCount[1] ||
         !ggml_vk_mat_vec_supports_q8_x8(a, b, dst) || !ggml_is_contiguous(b) || !ggml_vk_src1_prec_allows_q8(dst) ||
         !ggml_vk_should_use_mmvq(device, a->ne[1], b->ne[1], a->ne[0], a->type) ||
@@ -9399,7 +9400,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
 
     const uint64_t qx_sz = ggml_vk_align_size(ggml_type_size(src0->type) * x_ne / ggml_blck_size(src0->type), ctx->device->properties.limits.minStorageBufferOffsetAlignment);
     const uint64_t x_sz = x_non_contig ? ggml_vk_align_size(ggml_type_size(src0->type) * x_ne, ctx->device->properties.limits.minStorageBufferOffsetAlignment) : qx_sz;
-    const uint64_t y_sz = row_shader ? ggml_vk_align_size(ne11, 8) * (ne10 / 256) * (256 + 48 + 4) : // values, sums and scale
+    const uint64_t y_sz = row_shader ? ggml_vk_align_size(ne11, 8) * (ne10 / 256) * (256 + 80 + 4) : // values, sums and scale
                           quantize_y ? (ggml_vk_align_size(y_ne, 128) * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1)) :
                          ggml_type_size(y_kernel_type) * y_ne;
 

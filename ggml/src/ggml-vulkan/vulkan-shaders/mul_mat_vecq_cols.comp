@@ -14,6 +14,12 @@
 
 #include "mul_mat_vec_base.glsl"
 
+// The weights of IQ3_S are odd, so the shader uses w = 2 * q + 1. The sum of 32 products of q and half of the sum of
+// the activations fit in 16 bits, and the hardware can scale 16-bit sums without another instruction.
+#if defined(DATA_A_IQ3_S)
+#define HALF_WEIGHTS
+#endif
+
 // a subgroup has NUM_ROWS invocations
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -22,6 +28,7 @@ layout (constant_id = 2) const uint TOTAL_COLS = 16;
 
 // The dispatch computes this many workgroups of columns for all rows before it starts the next columns, so that their activations stay in the L2 cache.
 layout (constant_id = 3) const uint BATCH_GROUPS = 4;
+layout (constant_id = 5) const bool WIDE = false; // the activations have the order for many columns
 
 const uint SPLIT = BLOCK_SIZE / NUM_ROWS;
 
@@ -59,7 +66,16 @@ vec2 d; // scales of the sums and the mins
 
 SUM_TYPE s[NUM_COLS]; // scaled sums
 
+#if defined(HALF_WEIGHTS)
+// the tables use the first part of it until all sums are complete
+shared uint shared_words[SPLIT * TOTAL_COLS * NUM_ROWS];
+#define PARTIAL(i, c, r) shared_words[((i) * TOTAL_COLS + (c)) * NUM_ROWS + (r)]
+float acc[TOTAL_COLS];
+uint scale_pairs[4];
+float start_scaled;
+#else
 shared float partial[SPLIT][TOTAL_COLS][NUM_ROWS];
+#endif
 
 #include "mul_mat_vecq_block.glsl"
 
@@ -73,19 +89,42 @@ shared float partial[SPLIT][TOTAL_COLS][NUM_ROWS];
 #define SUM_START 0
 #endif
 
+int32_t y0[16], y1[16], y2[16]; // the current activations and the next ones
+
+#define LOAD_WORD(n) y2[n] = WIDE ? data_b[ib].qs[h / 4][h % 4 * 2 + n / 8][n / 4 % 2][n % 4] : data_b[ib].qs[h / 4][n % 8][h % 4 / 2][h % 2 * 2 + n / 8]
+void load_words(const uint h) {
+    REPEAT16(LOAD_WORD);
+}
+
+#define ADD_LOW(c) t[c] = dot4(low, y0[c], t[c])
+#define ADD_HIGH(c) t[c] = dot4(high, y0[8 + c], t[c])
+// adds the products of 8 weights
+void dot8(const uint h) {
+    if (h == 0) {
+        load_words(0);
+        y1 = y2;
+        load_words(1);
+    }
+    y0 = y1;
+    y1 = y2;
+    const uint low = q[h / 2][h % 2 * 2], high = q[h / 2][h % 2 * 2 + 1];
+    REPEAT8(ADD_LOW);
+    if (h < 30) load_words(h + 2);
+    REPEAT8(ADD_HIGH);
+}
+
 // adds the products of 16 weights, or starts new sums
 void dot16(const uint i, const bool first) {
-    if (i == 0 || !LOAD_AHEAD) load_y(i);
-    const ivec4 y[NUM_COLS] = y_next;
     if (first) {
+#if defined(HALF_WEIGHTS)
+#define START_SUM(c) t[c] = int32_t(data_b[ib].half_sums[i / 2][c / 4][c % 4])
+        REPEAT8(START_SUM);
+#else
         FOR_COLS t[c] = SUM_START;
+#endif
     }
-    t[0] = dot4(q[i][0], y[0].x, t[0]);
-    if (LOAD_AHEAD && i < 15) load_y(i + 1);
-    [[unroll]] for (uint c = 1; c < NUM_COLS; ++c) t[c] = dot4(q[i][0], y[c].x, t[c]);
-    FOR_COLS t[c] = dot4(q[i][1], y[c].y, t[c]);
-    FOR_COLS t[c] = dot4(q[i][2], y[c].z, t[c]);
-    FOR_COLS t[c] = dot4(q[i][3], y[c].w, t[c]);
+    dot8(2 * i);
+    dot8(2 * i + 1);
 }
 
 // m += products of the sums of 16 activations with 16 signed bytes
@@ -117,7 +156,11 @@ uint scale_at(const uint n) {
 }
 
 void add_scaled(const uint n) {
-#if defined(UINT_SUMS)
+#if defined(HALF_WEIGHTS)
+    const uint scale = uint(unpack16(scale_pairs[n / 2])[n % 2]);
+#define SCALE_SUM(c) s[c] = uint(unpack16(uint(t[c])).x) * scale + (n == 0 ? 0 : s[c])
+    REPEAT8(SCALE_SUM);
+#elif defined(UINT_SUMS)
     const uint scale = scale_at(n);
     FOR_COLS s[c] = (uint(t[c]) & 0xffffff) * scale + (n == 0 ? 0 : s[c]);
 #else
@@ -279,7 +322,7 @@ void unpack_step(const uint i) {
         const uvec2 grid = uvec2(iq3xxs_grid[bits(qs, 16 * l, 8)], iq3xxs_grid[bits(qs, 16 * l + 8, 8)]);
         const uint sign = bits(signs, 7 * g, 7);
 #else
-        const uvec2 grid = uvec2(iq3s_grid[bits(index[0], 16 * l, 16)], iq3s_grid[bits(index[1], 16 * l, 16)]);
+        const uvec2 grid = uvec2(IQ3S_GRID(bits(index[0], 16 * l, 16)), IQ3S_GRID(bits(index[1], 16 * l, 16)));
         const uint sign = bits(signs, 8 * g, 8);
 #endif
         const uvec2 v = apply_signs(grid, sign);
@@ -312,6 +355,12 @@ void unpack_block() {
     scale_bytes = uvec4(odd_bytes(x.x), odd_bytes(x.x >> 4), odd_bytes(x.y), odd_bytes(x.y >> 4));
 #else
     scale_bytes = uvec4(odd_bytes(x), odd_bytes(x >> 4), 0, 0);
+#endif
+#if defined(HALF_WEIGHTS)
+    FOR(k, 2) {
+        scale_pairs[2 * k]     = (scale_bytes[0] >> (16 * k) & 0xff) | ((scale_bytes[1] >> (16 * k) & 0xff) << 16);
+        scale_pairs[2 * k + 1] = (scale_bytes[0] >> (16 * k + 8) & 0xff) | ((scale_bytes[1] >> (16 * k + 8) & 0xff) << 16);
+    }
 #endif
     REPEAT16(unpack_step);
 }
@@ -359,6 +408,10 @@ void add_block(const uint part, const uint first_col) {
     FOR_COLS s[c] = float(int32_t(scaled[c]) - 32 * int32_t(sum[c]) - m[c] + SUM_START * 16 * 32 - start);
 #endif
 
+#if defined(HALF_WEIGHTS)
+#define ADD_SUM(c) acc[first_col + c] = fma(fma(float(s[c]), d.x, start_scaled), data_b[ib].d[c / 4][c % 4], acc[first_col + c])
+    REPEAT8(ADD_SUM);
+#else
     FOR_COLS {
 #if defined(DATA_A_Q2_K)
         float r = float(t[c]);
@@ -379,6 +432,7 @@ void add_block(const uint part, const uint first_col) {
 #endif
         partial[part][first_col + c][gl_SubgroupInvocationID] = fma(r, data_b[ib].d[c / 4][c % 4], partial[part][first_col + c][gl_SubgroupInvocationID]);
     }
+#endif
 }
 
 void main() {
@@ -400,19 +454,40 @@ void main() {
 
     const uint first_col = group * TOTAL_COLS;
     const uint num_cols = min(TOTAL_COLS, p.ne12 - first_col);
+#if defined(HALF_WEIGHTS)
+    FOR(c, TOTAL_COLS) acc[c] = 0;
+#else
     FOR(c, TOTAL_COLS) partial[part][c][gl_SubgroupInvocationID] = 0;
+#endif
     [[dont_unroll]] for (uint i = part; i < num_blocks; i += SPLIT) {
         ib = first_col / NUM_COLS * num_blocks + i;
         load_block(min(row, p.stride_d - 1), i, num_blocks);
         unpack_block();
         start = 0;
         FOR(k, 4) start = dot4(scale_bytes[k], 0x01010101, start);
+#if defined(HALF_WEIGHTS)
+        d.x *= 2;
+        start_scaled = float(start) * -32768.0 * d.x;
+        // With more columns, the code does not fit in the instruction cache. The driver unrolls this loop, SPIR-V optimization of the unrolled code takes 20 seconds.
+        [[unroll]] for (uint c = 0; c < TOTAL_COLS; c += NUM_COLS) {
+            if (c < num_cols) {
+                add_block(part, c);
+                ib += num_blocks;
+            }
+        }
+#else
         start *= SUM_START;
         for (uint c = 0; c < num_cols; c += NUM_COLS) {
             add_block(part, c);
             ib += num_blocks;
         }
+#endif
     }
+
+#if defined(HALF_WEIGHTS)
+    barrier();
+    FOR(c, TOTAL_COLS) PARTIAL(part, c, gl_SubgroupInvocationID) = floatBitsToUint(acc[c]);
+#endif
 
     barrier();
 
@@ -421,7 +496,11 @@ void main() {
     for (uint c = part; c < num_cols; c += SPLIT) {
         if (row < p.stride_d) {
             float sum = 0;
+#if defined(HALF_WEIGHTS)
+            FOR(i, SPLIT) sum += uintBitsToFloat(PARTIAL(i, c, gl_SubgroupInvocationID));
+#else
             FOR(i, SPLIT) sum += partial[i][c][gl_SubgroupInvocationID];
+#endif
             store_output(c, 0, d_offset, row, sum);
         }
     }

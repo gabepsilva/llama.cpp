@@ -1005,7 +1005,7 @@ struct vk_device_struct {
     // [type][reordered weights][columns - 1], null if the device does not use them
     vk_pipeline pipeline_mul_mat_vec_row[GGML_TYPE_COUNT][2][mul_mat_vec_max_cols];
     // for more columns, null if the device does not use it
-    vk_pipeline pipeline_mul_mat_vec_cols[GGML_TYPE_COUNT][2];
+    vk_pipeline pipeline_mul_mat_vec_cols[GGML_TYPE_COUNT][2][2]; // [reordered weights][wide]
     vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_id_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_id_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
