@@ -475,8 +475,8 @@ struct test_flash_attn_ext_swa : public test_flash_attn_ext {
     const int64_t pos_shift;
     const bool hole_blocks;
 
-    test_flash_attn_ext_swa(int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_swa, int64_t pos_shift = 0, bool hole_blocks = false)
-        : test_flash_attn_ext(128, 128, nh, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}),
+    test_flash_attn_ext_swa(int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_swa, int64_t pos_shift = 0, bool hole_blocks = false, ggml_type kv_type = GGML_TYPE_F16)
+        : test_flash_attn_ext(128, 128, nh, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type, {0, 2, 1, 3}),
           n_swa(n_swa), pos_shift(pos_shift), hole_blocks(hole_blocks) {
         GGML_ASSERT(kv > 0 && nb > 0 && nb <= kv);
         GGML_ASSERT(n_swa >= 0 && n_swa <= kv && pos_shift >= 0 && pos_shift < kv);
@@ -1892,6 +1892,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext_swa(8, 4,  1549, nb,   40));
         test_cases.emplace_back(new test_flash_attn_ext_swa(2, 8,  1536, nb, 1024, 700));
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {32, 2},  100, nb, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_flash_attn_ext_swa(2, 16, 1536, nb, 1024, 700, false, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext_swa(2, 16, 1549, nb,   40,   0, false, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext_swa(2, 16, 8192, nb, 8192,   0, false, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext_swa(8, 4,  1549, nb,   40,   0, false, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext_swa(2, 8,  1536, nb, 1024, 700, false, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {32, 2},  100, nb, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 2}, 4096, nb, true,  false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 2}, 4096, nb, true,  false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     }
 
@@ -2175,6 +2182,14 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 #endif
 
 void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
+
+    for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t kv : {1024, 2048, 16384, 131072}) {
+            for (int64_t nb : {1, 8, 16, 512}) {
+                test_cases.emplace_back(new test_flash_attn_ext_swa(2, 16, kv, nb, kv, 0, false, t));
+            }
+        }
+    }
 
     // Qwen3.8-Flash-Next pooled indexer prefill.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));

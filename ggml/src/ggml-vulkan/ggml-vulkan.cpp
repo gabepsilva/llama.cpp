@@ -2914,7 +2914,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     for (auto &fa : device->pipeline_flash_attn_f32_f16) {
         if (fa.first.path == FA_SCALAR_BCAST) {
-            ggml_vk_create_pipeline(device, fa.second, "flash_attn_bcast", flash_attn_bcast_len, flash_attn_bcast_data, "main", 10,
+            const bool q8_0 = fa.first.k_type == GGML_TYPE_Q8_0;
+            ggml_vk_create_pipeline(device, fa.second, q8_0 ? "flash_attn_bcast_q8_0" : "flash_attn_bcast", q8_0 ? flash_attn_bcast_q8_0_len : flash_attn_bcast_len,
+                                    q8_0 ? flash_attn_bcast_q8_0_data : flash_attn_bcast_data, "main", 10,
                                     sizeof(vk_flash_attn_push_constants), {fa.first.Br, 1, 1},
                                     get_fa_spec_constants(device, fa.first), 1, true, true, fa.first.subgroup_size);
         }
@@ -11662,15 +11664,16 @@ static bool ggml_vk_fa_use_bcast(const vk_device & device, const ggml_tensor * d
     const ggml_tensor * v    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
     const int64_t heads = q->ne[2] / k->ne[2];
-    return ggml_vk_fa_avoid_spills(device) && device->fp16 && device->subgroup_size_control && device->subgroup_require_full_support &&
+    return device->architecture == AMD_RDNA2 && device->fp16 && device->subgroup_size_control && device->subgroup_require_full_support &&
            device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32 && device->subgroup_arithmetic && device->subgroup_ballot && device->subgroup_vote &&
-           k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && k->ne[0] == 128 && v->ne[0] == 128 &&
+           k->type == v->type && (k->type == GGML_TYPE_F16 || (k->type == GGML_TYPE_Q8_0 && device->integer_dot_product && device->integer_dot_signed && device->subgroup_clustered)) &&
+           k->ne[0] == 128 && v->ne[0] == 128 &&
            k->ne[2] == v->ne[2] && heads * k->ne[2] == q->ne[2] && (!mask || mask->ne[2] == 1) &&
            k->ne[3] == q->ne[3] && v->ne[3] == q->ne[3] && (!mask || mask->ne[3] == 1 || mask->ne[3] == q->ne[3]) &&
            // 16 rows (heads x tokens) use the same K and V
            heads > 1 && (heads % 16 == 0 || 16 % heads == 0) && heads * q->ne[1] >= 16 &&
-           // slower for a single token with a short context
-           (q->ne[1] > 1 || k->ne[1] >= 2048) &&
+           // slower for a single token with a short context, and with f16 K/V on Mesa
+           (q->ne[1] > 1 || (k->ne[1] >= 2048 && (k->type == GGML_TYPE_Q8_0 || ggml_vk_fa_avoid_spills(device)))) &&
            ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f && // ALiBi, softcap
            ggml_get_op_params_i32(dst, 4) == 0 && !dst->src[4] && !dst->src[5] && !dst->src[6]; // sparse mask, sinks, K/V rows, bias
 }
@@ -11793,7 +11796,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
     vk_fa_fp8_sel fp8 = ggml_vk_fa_fp8_select(ctx, q, k, v, mask, dst, KV, qk_ratio, f32acc, !kv_rows || rows_compact,
                                                is_dense_kv_cache(k) && is_dense_kv_cache(v));
-    const bool use_bcast = ggml_vk_fa_use_bcast(ctx->device, dst) && tensor_aligned_with(q, 16) && tensor_aligned_with(k, 16) && tensor_aligned_with(v, 16);
+    const uint32_t kv_align = k->type == GGML_TYPE_Q8_0 ? 4 : 16;
+    const bool use_bcast = ggml_vk_fa_use_bcast(ctx->device, dst) && tensor_aligned_with(q, 16) && tensor_aligned_with(k, kv_align) && tensor_aligned_with(v, kv_align);
     // gated to AMD, except RDNA4, which regressed in benchmarks
     const bool kv_raw_strided = (rows_compact && (kv_raw || fp8.mode != FA_FP8_NONE) && (HSK % 8) == 0 && (HSV % 8) == 0) ||
                                 (ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
@@ -11826,7 +11830,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         return pipeline && CEIL_DIV(n_el, pipeline->wg_denoms[0]) <= ctx->device->properties.limits.maxComputeWorkGroupCount[0];
     };
     const bool kv_f8 = k->type == GGML_TYPE_F8_E4M3 && v->type == GGML_TYPE_F8_E4M3;
-    const bool use_dequant_kv = (fp8.mode == FA_FP8_NONE || kv_rows) &&
+    const bool use_dequant_kv = !use_bcast && (fp8.mode == FA_FP8_NONE || kv_rows) &&
                                 ((dequant_cache || (((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64)) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&

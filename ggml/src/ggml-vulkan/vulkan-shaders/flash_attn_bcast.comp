@@ -7,11 +7,17 @@
 #extension GL_KHR_shader_subgroup_vote : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef KV_Q8_0
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#endif
 
 #include "types.glsl"
 #include "flash_attn_base.glsl"
 
-// Attention with f16 K/V of 128 values. A workgroup has 16 rows (heads x tokens) that use the same K and V.
+// Attention with f16 or Q8_0 K/V of 128 values. A workgroup has 16 rows (heads x tokens) that use the same K and V.
 // Each subgroup does blocks of 32 cells, shared memory merges the results.
 // Q*K: an invocation is a cell. P*V: an invocation is 4 values. The other factor is broadcast, so all multiply-adds are packed 16-bit operations.
 
@@ -26,10 +32,20 @@ const uint32_t num_subgroups = WorkGroupSize / SG_SIZE;
 // a row is one head of one token
 const uint32_t HEADS = ROWS / GQA_TOK;
 
+#ifdef KV_Q8_0
+// a Q8_0 block is a 16-bit scale and 32 bytes, so 2 blocks are 17 words
+#define BLOCK_HALVES 17
+#define ROW_WORDS(blocks) ((blocks) * BLOCK_HALVES / 2)
+layout (binding = 0) readonly buffer Q {vec4 data_q[];};
+layout (binding = 1) readonly buffer K {uint data_k[];};
+layout (binding = 2) readonly buffer V {uint data_v[];};
+layout (binding = 2) readonly buffer VS {float16_t data_vs[];};
+#else
 layout (binding = 0) readonly buffer Q {vec2 data_q[];};
 // 32-bit words: the AMD Windows driver splits f16vec4 loads into four 16-bit loads
 layout (binding = 1) readonly buffer K {uvec4 data_k[];};
 layout (binding = 2) readonly buffer V {uvec2 data_v[];};
+#endif
 layout (binding = 3) readonly buffer M {float16_t data_m[];};
 
 shared f16vec4 osh[num_subgroups * ROWS][SG_SIZE];
@@ -49,9 +65,15 @@ void main() {
 
     const uint lane = gl_SubgroupInvocationID;
 
+#ifdef KV_Q8_0
+    const uint q_offset = (tok * p.nb01 + (head * p.nb02 + batch * p.nb03) / 4) / 4 + lane;
+    const uint k_offset = (kv_head * p.nb12 + batch * p.nb13) / 4;
+    const uint v_offset = (kv_head * p.nb22 + batch * p.nb23) / 4;
+#else
     const uint q_offset = (tok * p.nb01 + (head * p.nb02 + batch * p.nb03) / 4) / 2 + lane;
     const uint k_offset = (kv_head * p.nb12 + batch * p.nb13) / 16;
     const uint v_offset = (kv_head * p.nb22 + batch * p.nb23) / 8;
+#endif
     const uint m_offset = ((p.nem3 > 1 ? batch : 0) * p.nem1 + tok) * p.KV;
 
     // the driver unrolls loops with a constant count, then the code does not fit the instruction cache
@@ -60,13 +82,27 @@ void main() {
     // the last group can have fewer tokens
     const uint last_tok = p.ne2 - 1 - tok;
 
-    uint qa[ROWS], qb[ROWS];
     const float q_scale = p.scale * LOG2E;
+#ifdef KV_Q8_0
+    // an invocation has 4 values of Q and the scale of its block of 32 values
+    int qi[ROWS];
+    float qd[ROWS];
+    FOR_ROWS {
+        const vec4 q = data_q[q_offset + min(r / HEADS, last_tok) * (p.nb01 / 4) + r % HEADS * (p.nb02 / 16)] * q_scale;
+        const vec4 a = abs(q);
+        qd[r] = subgroupClusteredMax(max(max(a.x, a.y), max(a.z, a.w)), 8) / 127.0;
+        qi[r] = pack32(i8vec4(roundEven(q * (qd[r] != 0 ? 1 / qd[r] : 0))));
+    }
+    const uint v_block = lane / 8;
+    const uint v_half = v_block * BLOCK_HALVES + 1 + lane % 8 * 2;
+#else
+    uint qa[ROWS], qb[ROWS];
     FOR_ROWS {
         const uint i = q_offset + min(r / HEADS, last_tok) * (p.nb01 / 2) + r % HEADS * (p.nb02 / 8);
         qa[r] = packFloat2x16(f16vec2(data_q[i] * q_scale));
         qb[r] = packFloat2x16(f16vec2(data_q[i + SG_SIZE] * q_scale));
     }
+#endif
 
     // output, maximum of the logits (log2) and sum of the weights
     vec4 Of[ROWS];
@@ -91,6 +127,29 @@ void main() {
             continue;
         }
 
+#ifdef KV_Q8_0
+        const uint k_row = k_offset + col * ROW_WORDS(p.nb11);
+        [[dont_unroll]] for (uint h = 0; h < 2 * one; ++h) {
+            uint x[BLOCK_HALVES];
+            [[unroll]] for (uint d = 0; d < BLOCK_HALVES; ++d) x[d] = data_k[k_row + h * BLOCK_HALVES + d];
+            int ta[ROWS], tb[ROWS];
+            FOR_ROWS { ta[r] = 0; tb[r] = 0; }
+            [[unroll]] for (uint d = 0; d < 8; ++d) {
+                const int ka = int((x[d] >> 16) | (x[d + 1] << 16));
+                FOR_ROWS ta[r] += dotPacked4x8EXT(ka, subgroupBroadcast(qi[r], h * 16 + d));
+            }
+            [[unroll]] for (uint d = 0; d < 8; ++d) {
+                const int kb = int(x[d + 9]);
+                FOR_ROWS tb[r] += dotPacked4x8EXT(kb, subgroupBroadcast(qi[r], h * 16 + 8 + d));
+            }
+            const float da = float(unpackFloat2x16(x[0]).x);
+            const float db = float(unpackFloat2x16(x[8]).y);
+            FOR_ROWS {
+                s[r] = fma(float(ta[r]) * da, subgroupBroadcast(qd[r], h * 16), s[r]);
+                s[r] = fma(float(tb[r]) * db, subgroupBroadcast(qd[r], h * 16 + 8), s[r]);
+            }
+        }
+#else
         const uint k_row = k_offset + col * p.nb11 / 8;
         [[dont_unroll]] for (uint h = 0; h < 4 * one; ++h) {
             f16vec4 k[8];
@@ -110,6 +169,7 @@ void main() {
             }
             FOR_ROWS s[r] += float(t[r].x) + float(t[r].y);
         }
+#endif
 
         float w[ROWS];
         FOR_ROWS {
@@ -130,8 +190,16 @@ void main() {
         [[dont_unroll]] for (uint h = 0; h < SG_SIZE * one; h += V_STEP) {
             f16vec4 v[V_STEP];
             [[unroll]] for (uint c = 0; c < V_STEP; ++c) {
+#ifdef KV_Q8_0
+                const uint v_row = v_offset + min(c0 + h + c, p.KV - 1) * ROW_WORDS(p.nb21);
+                const uint lo = data_v[v_row + v_half / 2];
+                const uint hi = data_v[v_row + v_half / 2 + 1];
+                const i8vec4 x = unpack8(int(v_half % 2 == 1 ? (lo >> 16) | (hi << 16) : lo));
+                v[c] = f16vec4(x) * data_vs[v_row * 2 + v_block * BLOCK_HALVES];
+#else
                 const uvec2 x = data_v[v_offset + min(c0 + h + c, p.KV - 1) * (p.nb21 / 4) + lane];
                 v[c] = f16vec4(unpackFloat2x16(x.x), unpackFloat2x16(x.y));
+#endif
             }
             [[unroll]] for (uint c = 0; c < V_STEP; ++c) {
                 [[unroll]] for (uint r = 0; r < ROWS / 2; ++r) {
