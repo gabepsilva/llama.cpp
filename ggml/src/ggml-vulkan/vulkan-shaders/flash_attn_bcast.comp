@@ -193,7 +193,7 @@ void main() {
 #ifdef KV_Q8_0
                 const uint v_row = v_offset + min(c0 + h + c, p.KV - 1) * ROW_WORDS(p.nb21);
                 const uint lo = data_v[v_row + v_half / 2];
-                const uint hi = data_v[v_row + v_half / 2 + 1];
+                const uint hi = data_v[v_row + (v_half + 1) / 2]; // the word of lo for an even v_half, so the last row stays in the buffer
                 const i8vec4 x = unpack8(int(v_half % 2 == 1 ? (lo >> 16) | (hi << 16) : lo));
                 v[c] = f16vec4(x) * data_vs[v_row * 2 + v_block * BLOCK_HALVES];
 #else
