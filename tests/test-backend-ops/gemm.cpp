@@ -1328,6 +1328,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         for (int64_t n : {4, 6, 7, 8, 13}) {
             for (int64_t k : {512, 1536}) {
                 test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 100, n, k, {1, 1}, {1, 1}));
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 612, n, k, {1, 1}, {1, 1})); // the other shaders compute up to 512 rows
             }
         }
     }

@@ -7601,7 +7601,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         if (large) {
             dmmv_wg = DMMV_WG_SIZE_LARGE;
         }
-    } else if (ctx->device->architecture == vk_device_architecture::AMD_RDNA2 && b_type == GGML_TYPE_Q8_1 && m <= 512 &&
+    } else if (ctx->device->architecture == vk_device_architecture::AMD_RDNA2 && b_type == GGML_TYPE_Q8_1 && m <= mul_mat_vec_large_wg_max_rows &&
                a_type != GGML_TYPE_IQ1_S && a_type != GGML_TYPE_IQ1_M && a_type != GGML_TYPE_MXFP4) { // the tables of these types need too much shared memory
         dmmv_wg = DMMV_WG_SIZE_LARGE;
     }
@@ -9256,6 +9256,10 @@ static vk_pipeline ggml_vk_mat_vec_row_pipeline(const vk_device & device, const 
     // For one column the other shaders are a little faster, but products of the same input need the same format of the activations.
     const bool has_reordered = device->weight_order_version != 0;
     if ((b->ne[1] == 1 && !has_reordered) || !ggml_vk_mat_vec_supports_q8_x8(a, b, dst)) {
+        return nullptr;
+    }
+    // With few rows, this shader has too few workgroups to keep the GPU busy. The other shaders use large workgroups there, except for IQ1.
+    if (a->ne[1] <= mul_mat_vec_large_wg_max_rows && !ggml_vk_is_reordered(a) && a->type != GGML_TYPE_IQ1_S && a->type != GGML_TYPE_IQ1_M) {
         return nullptr;
     }
     if (CEIL_DIV(a->ne[1], 32) * CEIL_DIV(b->ne[1], mul_mat_vec_max_cols) > device->properties.limits.maxComputeWorkGroupCount[0]) {

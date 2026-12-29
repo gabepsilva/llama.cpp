@@ -456,6 +456,8 @@ struct vk_queue {
 static constexpr uint32_t mul_mat_vec_max_cols = 8;
 // products with more columns use pipeline_mul_mat_vec_cols
 static constexpr uint32_t mul_mat_vec_row_max_cols = 24;
+// Up to this many rows, RDNA2 uses the large workgroups of the mat-vec shaders with quantized activations.
+static constexpr uint32_t mul_mat_vec_large_wg_max_rows = 512;
 
 static constexpr uint32_t p021_max_gqa_ratio = 8;
 
