@@ -872,9 +872,14 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
         }
 
-        prompt = std::move(it_best->prompt);
+        if (lcp_best == (int) it_best->prompt.tokens.size()) {
+            prompt = std::move(it_best->prompt);
 
-        states.erase(it_best);
+            states.erase(it_best);
+        } else {
+            // the new prompt only shares the start, keep the entry so that its own conversation can continue
+            prompt = it_best->prompt.clone();
+        }
 
         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
     }
