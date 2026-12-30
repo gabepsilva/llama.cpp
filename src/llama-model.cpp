@@ -2221,6 +2221,42 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
+    if (d2t && dflash_selector_hidden && d2t->type == GGML_TYPE_I64 && d2t->buffer && !no_alloc()) {
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(d2t->buffer);
+        if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                buft = ggml_backend_dev_buffer_type(dev);
+            }
+        }
+        ggml_init_params ctx_params = {
+            /*.mem_size   =*/ ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx { ggml_init(ctx_params) };
+        if (!ctx) {
+            throw std::runtime_error("failed to create d2t_i32 context");
+        }
+        const int64_t n_draft_vocab = d2t->ne[0];
+        d2t_i32 = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, n_draft_vocab);
+        ggml_set_name(d2t_i32, "d2t.i32");
+        ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+        if (!buffer) {
+            throw std::runtime_error(format("unable to allocate %s d2t_i32 buffer", ggml_backend_buft_name(buft)));
+        }
+        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        std::vector<int64_t> src_ids((size_t) n_draft_vocab);
+        ggml_backend_tensor_get(d2t, src_ids.data(), 0, src_ids.size() * sizeof(int64_t));
+        std::vector<int32_t> dst_ids((size_t) n_draft_vocab);
+        for (int64_t i = 0; i < n_draft_vocab; ++i) {
+            dst_ids[(size_t) i] = (int32_t) src_ids[(size_t) i];
+        }
+        ggml_backend_tensor_set(d2t_i32, dst_ids.data(), 0, dst_ids.size() * sizeof(int32_t));
+        std::vector<ggml_backend_buffer_ptr> buffers;
+        buffers.emplace_back(std::move(buffer));
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+    }
+
     load_tensors_hadamard();
 
     return true;
