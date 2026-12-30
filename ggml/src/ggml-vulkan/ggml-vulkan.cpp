@@ -4645,6 +4645,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         CREATE_MAT_VEC_COLS(GGML_TYPE_Q2_K,    q2_k)
         CREATE_MAT_VEC_COLS(GGML_TYPE_Q3_K,    q3_k)
         CREATE_MAT_VEC_COLS(GGML_TYPE_Q4_K,    q4_k)
+        CREATE_MAT_VEC_COLS(GGML_TYPE_Q5_K,    q5_k)
         CREATE_MAT_VEC_COLS(GGML_TYPE_Q6_K,    q6_k)
         CREATE_MAT_VEC_COLS(GGML_TYPE_Q8_0,    q8_0)
         CREATE_MAT_VEC_COLS(GGML_TYPE_IQ1_S,   iq1_s)

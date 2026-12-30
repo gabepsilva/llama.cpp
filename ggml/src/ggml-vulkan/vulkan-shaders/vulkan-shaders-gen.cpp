@@ -104,7 +104,7 @@ const std::vector<std::string> mat_vec_row_cols = {"1", "2", "3", "4", "5", "6",
 
 // types of mul_mat_vecq_cols.comp
 bool has_mat_vec_cols_shader(const std::string& type_name) {
-    return has_mat_vec_row_shader(type_name) || type_name == "iq4_xs";
+    return has_mat_vec_row_shader(type_name) || type_name == "iq4_xs" || type_name == "q5_k";
 }
 
 bool is_lut_quant(const std::string& type_name) {

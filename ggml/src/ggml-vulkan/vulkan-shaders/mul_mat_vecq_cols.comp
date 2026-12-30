@@ -221,6 +221,18 @@ void unpack_block() {
     scale_bytes = uvec4(w[1] & 0x3f3f3f3f, (w[3] & 0x0f0f0f0f) | ((w[1] >> 2) & 0x30303030), 0, 0);
     REPEAT16(unpack_step);
 }
+#elif defined(DATA_A_Q5_K)
+void unpack_step(const uint i) {
+    FOR(j, 4) q[i][j] = ((w[12 + (i / 4) * 8 + (i % 2) * 4 + j] >> (4 * ((i / 2) % 2))) & 0x0f0f0f0f) |
+                        (((w[4 + (i % 2) * 4 + j] >> (i / 2)) & 0x01010101) << 4);
+}
+
+void unpack_block() {
+    d = unpackHalf2x16(w[0]);
+    mins.xy = uvec2(w[2] & 0x3f3f3f3f, ((w[3] >> 4) & 0x0f0f0f0f) | ((w[2] >> 2) & 0x30303030));
+    scale_bytes = uvec4(w[1] & 0x3f3f3f3f, (w[3] & 0x0f0f0f0f) | ((w[1] >> 2) & 0x30303030), 0, 0);
+    REPEAT16(unpack_step);
+}
 #elif defined(DATA_A_Q3_K)
 void unpack_step(const uint i) {
     FOR(j, 4) {
@@ -424,7 +436,7 @@ void add16(const uint i) {
 void add_block(const uint part, const uint first_col) {
     REPEAT16(add16);
 
-#if defined(DATA_A_Q4_K)
+#if defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
     ivec4 y[NUM_COLS];
     FOR_COLS y[c] = data_b[ib].sums32[c];
     FOR_COLS {
@@ -454,7 +466,7 @@ void add_block(const uint part, const uint first_col) {
 #if !defined(DATA_A_IQ4_XS) && !defined(DATA_A_Q2_0) && !defined(DATA_A_Q8_0) // their scales contain it
         r *= d.x;
 #endif
-#if defined(DATA_A_Q2_K) || defined(DATA_A_Q4_K)
+#if defined(DATA_A_Q2_K) || defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
         r = fma(-d.y, float(m[c]), r);
 #elif defined(DATA_A_Q6_K)
         r = fma(-32.0 * d.x, float(m[c]), r);

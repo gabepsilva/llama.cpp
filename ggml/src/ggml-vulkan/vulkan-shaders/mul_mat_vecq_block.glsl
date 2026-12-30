@@ -8,6 +8,8 @@ layout (binding = 0) readonly buffer A_WORDS {uint data_a_words[];};
 #define BLOCK_BYTES 110
 #elif defined(DATA_A_Q4_K)
 #define BLOCK_BYTES 144
+#elif defined(DATA_A_Q5_K)
+#define BLOCK_BYTES 176
 #elif defined(DATA_A_Q6_K)
 #define BLOCK_BYTES 210
 #elif defined(DATA_A_IQ1_S)
