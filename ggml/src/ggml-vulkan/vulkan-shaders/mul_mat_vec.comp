@@ -120,22 +120,21 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 #if defined(DATA_A_F32) || defined(DATA_A_F16) || defined(DATA_A_BF16) || defined(DATA_A_F8_E4M3)
 void iter_aligned_nonquant(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint tid, const uint i)
 {
+    const uint col = i*BLOCK_SIZE + K_PER_ITER*tid;
+    vec4 b[NUM_COLS];
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-        const uint col = i*BLOCK_SIZE + K_PER_ITER*tid;
-        const uint iqs = 0; // quant index
-        const uint iybs = col; // y block start index
+        b[j] = load_b_vec4((j*p.batch_stride_b + b_offset + col) / 4);
+    }
 
-        const vec4 b = load_b_vec4((j*p.batch_stride_b + b_offset + iybs + iqs) / 4);
+    uint ibi = first_row*p.ncols;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint ib = (ibi + col)/QUANT_K; // block index
+        ibi += p.ncols;
 
-        uint ibi = first_row*p.ncols;
-        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-            const uint ib = (ibi + col)/QUANT_K; // block index
-            ibi += p.ncols;
+        const vec4 v = dequantize4_aligned(ib, 0, a_offset);
 
-            const vec4 v = dequantize4_aligned(ib, iqs, a_offset);
-
-            // matrix multiplication
-            temp[j][n] += dot(v, b);
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            temp[j][n] += dot(v, b[j]);
         }
     }
 }
