@@ -826,8 +826,9 @@ struct vk_prefetch_product {
 
 // Reads the weights of the next products on a second compute queue, so that they are in the last level cache.
 struct vk_weight_prefetch {
-    static constexpr uint32_t max_cols     = 8;  // more columns are limited by the math, and the reads slow them down
+    static constexpr uint32_t max_cols     = 16; // up to 8 uses 48 WGs, 9..16 uses 32 WGs
     static constexpr uint32_t workgroups   = 48; // more reads at a time delay the reads of the graph
+    static constexpr uint32_t workgroups_wide = 32;
     static constexpr uint32_t chunk_size   = 4 * 32 * 64;
     static constexpr uint32_t window       = (112u << 20) / chunk_size; // a little less than the 128 MB cache
     static constexpr uint32_t slots        = 8;

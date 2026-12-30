@@ -5821,13 +5821,16 @@ static void ggml_vk_weight_prefetch_graph(ggml_backend_vk_context * ctx, const g
     const ggml_tensor * input = nullptr;
     uint32_t chunks = 0;
     uint32_t group_first_chunk = 0;
+    uint32_t max_n = 0;
     for (int i = 0; i < cgraph->n_nodes && products.size() < vk_weight_prefetch::max_products; i++) {
         const ggml_tensor * node = cgraph->nodes[i];
-        if (node->op != GGML_OP_MUL_MAT || !ggml_is_quantized(node->src[0]->type) || node->src[1]->ne[1] > vk_weight_prefetch::max_cols || ggml_nbytes(node->src[0]) < (256 << 10)) {
+        const uint32_t col_limit = node->src[0]->type == GGML_TYPE_IQ3_S ? 8u : vk_weight_prefetch::max_cols;
+        if (node->op != GGML_OP_MUL_MAT || !ggml_is_quantized(node->src[0]->type) || node->src[1]->ne[1] > col_limit || ggml_nbytes(node->src[0]) < (256 << 10)) {
             continue;
         }
         const ggml_tensor * weights = node->src[0];
         const auto * buf_ctx = (const ggml_backend_vk_buffer_context *) weights->buffer->context;
+        max_n = std::max<uint32_t>(max_n, node->src[1]->ne[1]);
         // products with the same input run at the same time
         if (input != node->src[1]) {
             input = node->src[1];
@@ -5864,7 +5867,7 @@ static void ggml_vk_weight_prefetch_graph(ggml_backend_vk_context * ctx, const g
     cmd.begin({ vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
     cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pf->pipeline);
     cmd.pushConstants(pf->layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
-    cmd.dispatch(vk_weight_prefetch::workgroups, 1, 1);
+    cmd.dispatch(max_n > 8 ? vk_weight_prefetch::workgroups_wide : vk_weight_prefetch::workgroups, 1, 1);
     cmd.end();
     vk::SubmitInfo submit;
     submit.setCommandBuffers(cmd);
