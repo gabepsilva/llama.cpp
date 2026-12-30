@@ -12254,7 +12254,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                   v->nb[1] != (uint64_t)HSV * ggml_type_size(v->type)) &&
                                  (HSK % 8) == 0 && (HSV % 8) == 0);
     // if row lists would read each quantized cache cell 4+ times on average, dequantize the whole cache instead
+    const uint64_t dequant_cache_sz = (uint64_t)(HSK * nek2 + HSV * nev2) * nek1 * nek3 * sizeof(ggml_fp16_t);
     const bool dequant_cache = kv_rows && !rows_compact && k_quant && v_quant &&
+                               !(ctx->device->architecture == AMD_RDNA2 && ggml_vk_fa_scalar_uses_mmq(ctx->device, k->type, v->type) && dequant_cache_sz > 96ULL * 1024 * 1024) &&
                                (uint64_t)neq3 * std::min<int64_t>(KV, nek1) >= 4 * (uint64_t)nek1 * nek3;
     // rows per head in the f16 scratch
     const uint32_t kv_scratch_rows = dequant_cache ? (uint32_t)nek1 : KV;
