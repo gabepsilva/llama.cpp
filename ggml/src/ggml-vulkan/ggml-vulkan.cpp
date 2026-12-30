@@ -163,10 +163,10 @@ bool ggml_vk_lightning_indexer_k_type_supported(ggml_type type) {
 }
 
 // needs to stay aligned with the shared arrays in lightning_indexer.comp
-static bool ggml_vk_lightning_indexer_shmem_support(const vk_device& device) {
+static bool ggml_vk_lightning_indexer_shmem_support(const vk_device& device, uint32_t bt = 8) {
     const uint32_t head_size = 128;
     const uint32_t BK = 64;
-    const uint32_t BT = 8;
+    const uint32_t BT = bt;
     // FLOAT_TYPE is float16_t in the FLOAT16 variant and float otherwise
     const uint32_t float_type_size = device->fp16 ? sizeof(ggml_fp16_t) : sizeof(float);
 
@@ -5292,11 +5292,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_gated_linear_attn_f32, "gated_linear_attn_f32", gated_linear_attn_f32_len, gated_linear_attn_f32_data, "main", 6, sizeof(vk_op_gated_linear_attn_push_constants), {1, 1, 1}, {}, 1);
 
+    const bool li_wide_ok = ggml_vk_lightning_indexer_shmem_support(device, 32);
     for (ggml_type k_type : lightning_indexer_k_types) {
         const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
         const size_t li_len  = device->fp16 ? lightning_indexer_f32_len  : lightning_indexer_f32_fp32_len;
         const char * li_data = device->fp16 ? lightning_indexer_f32_data : lightning_indexer_f32_fp32_data;
-        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), li_len, li_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), li_len, li_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), 8u}, 1, true);
+        if (li_wide_ok) {
+            const std::string wname = name + "_bt32";
+            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32_wide[k_type], wname.c_str(), li_len, li_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), 32u}, 1, true);
+        }
     }
 
     {
@@ -13864,6 +13869,9 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
     case GGML_OP_LIGHTNING_INDEXER:
         // only the k type selects a pipeline, the other types are fixed by ggml_lightning_indexer()
         if (ggml_vk_lightning_indexer_k_type_supported(src1->type)) {
+            if (src0->ne[2] >= 64 && ctx->device->pipeline_lightning_indexer_f32_wide[src1->type]) {
+                return ctx->device->pipeline_lightning_indexer_f32_wide[src1->type];
+            }
             return ctx->device->pipeline_lightning_indexer_f32[src1->type];
         }
         return nullptr;
@@ -15083,9 +15091,10 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t n_streams = q->ne[3];
     const uint32_t n_masks   = m->ne[3];
 
-    // one workgroup per tile of 64 keys and 8 tokens, see lightning_indexer.comp
+    // one workgroup per tile of 64 keys and BT (8 or 32) tokens, see lightning_indexer.comp
+    const uint32_t bt = (n_tokens >= 64 && pipeline == ctx->device->pipeline_lightning_indexer_f32_wide[k->type]) ? 32u : 8u;
     const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
-    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, 8);
+    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, bt);
 
     // q, w and dst are f32 and m is f16, so their strides are passed in elements;
     // k may be quantized, so its strides stay in bytes
