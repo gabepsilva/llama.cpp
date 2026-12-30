@@ -973,6 +973,15 @@ struct vk_op_dflash2_conv_push_constants {
     uint32_t dst_nb1;
 };
 
+struct vk_op_moe_weighted_sum_push_constants {
+    uint32_t M;
+    uint32_t n_used;
+    uint32_t n_tok;
+    uint32_t x_offset;
+    uint32_t w_offset;
+    uint32_t d_offset;
+};
+
 struct vk_op_conv2d_push_constants {
     uint32_t Cout;
     uint32_t Cin;

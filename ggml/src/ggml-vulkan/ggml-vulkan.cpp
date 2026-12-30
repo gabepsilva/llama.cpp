@@ -5473,6 +5473,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_silu_f32,      "ssm_conv_silu_f32",      ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 1}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_bias_silu_f32, "ssm_conv_bias_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 1, 1}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dflash2_conv_f32,       "dflash2_conv_f32",       dflash2_conv_f32_len, dflash2_conv_f32_data, "main", 4, sizeof(vk_op_dflash2_conv_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_moe_weighted_sum_f32,   "moe_weighted_sum_f32",   moe_weighted_sum_f32_len, moe_weighted_sum_f32_data, "main", 3, sizeof(vk_op_moe_weighted_sum_push_constants), {128, 1, 1}, {}, 1);
     // The MoE kernels (mul_mat_vec_moe.comp) are created on demand, see ggml_vk_moe_vec_pipeline.
     for (auto & moe : device->pipeline_moe_vec) {
         const vk_moe_vec_key & key = moe.first;
@@ -11363,6 +11364,122 @@ static const ggml_tensor * ggml_vk_moe_vec_scale(const ggml_tensor * mm, uint32_
         stride = 1;                            // one per expert
     }
     return scale;
+}
+
+// The nodes of a MOE_WEIGHTED_SUM chain: MUL(x [M, n_used, n_tok], w [1, n_used, n_tok]), VIEW per expert slot, and ADDs summing them.
+struct vk_moe_weighted_sum {
+    const ggml_tensor * x = nullptr;
+    const ggml_tensor * w = nullptr;
+    int n_used = 0;
+    int n = 0;
+};
+
+static bool ggml_vk_moe_weighted_sum_nodes(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx, vk_moe_weighted_sum & ws) {
+    ws = {};
+    if (!ctx->device->pipeline_moe_weighted_sum_f32) {
+        return false;
+    }
+    const auto node = [&](int k) { return k < cgraph->n_nodes ? cgraph->nodes[k] : nullptr; };
+    const ggml_tensor * mul = cgraph->nodes[node_idx];
+    if (mul->op != GGML_OP_MUL || mul->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_tensor * x = mul->src[0];
+    const ggml_tensor * w = mul->src[1];
+    if (x->ne[0] == 1 && w->ne[0] > 1) {
+        std::swap(x, w);
+    }
+    if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
+        x->ne[3] != 1 || w->ne[0] != 1 || w->ne[1] != x->ne[1] || w->ne[2] != x->ne[2] || w->ne[3] != 1 ||
+        !ggml_is_contiguous(x) || !ggml_is_contiguous(w)) {
+        return false;
+    }
+    const int64_t M = x->ne[0];
+    const int64_t n_used = x->ne[1];
+    const int64_t n_tok = x->ne[2];
+    if (n_used < 2 || 2 * n_used > VK_MAX_FUSED_NODES ||
+        CEIL_DIV((uint64_t)M, 128ull) > ctx->device->properties.limits.maxComputeWorkGroupCount[0] ||
+        (uint64_t)n_tok > ctx->device->properties.limits.maxComputeWorkGroupCount[1]) {
+        return false;
+    }
+    ggml_op ops[VK_MAX_FUSED_NODES];
+    int n_ops = 0;
+    ops[n_ops++] = GGML_OP_MUL;
+    int k = node_idx + 1;
+    const int first_view = k;
+    for (int e = 0; e < n_used; ++e, ++k) {
+        const ggml_tensor * v = node(k);
+        if (!v || v->op != GGML_OP_VIEW || v->src[0] != mul || v->type != GGML_TYPE_F32 ||
+            v->ne[0] != M || v->ne[1] != n_tok || !ggml_is_matrix(v) ||
+            v->nb[1] != mul->nb[2] || v->view_offs != (size_t)e * mul->nb[1]) {
+            return false;
+        }
+        ops[n_ops++] = GGML_OP_VIEW;
+    }
+    const ggml_tensor * last = cgraph->nodes[first_view];
+    for (int e = 1; e < n_used; ++e, ++k) {
+        const ggml_tensor * t = node(k);
+        const ggml_tensor * view = cgraph->nodes[first_view + e];
+        if (!t || t->op != GGML_OP_ADD || t->type != GGML_TYPE_F32 ||
+            !((t->src[0] == last && t->src[1] == view) || (t->src[1] == last && t->src[0] == view))) {
+            return false;
+        }
+        last = t;
+        ops[n_ops++] = GGML_OP_ADD;
+    }
+    if (!ggml_is_contiguous(last) || last->ne[0] != M || last->ne[1] != n_tok || last->ne[2] != 1 || last->ne[3] != 1) {
+        return false;
+    }
+    const int last_idx = node_idx + n_ops - 1;
+    const int n_edges = (int)n_used + 2 * ((int)n_used - 1);
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, n_ops, ops, &last_idx, 1) ||
+        ggml_vk_moe_inner_edges(cgraph, node_idx, n_ops - 1) != n_edges) {
+        return false;
+    }
+    auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        if (a->buffer != b->buffer) {
+            return false;
+        }
+        const uintptr_t a0 = (uintptr_t)a->data;
+        const uintptr_t a1 = a0 + ggml_nbytes(a);
+        const uintptr_t b0 = (uintptr_t)b->data;
+        const uintptr_t b1 = b0 + ggml_nbytes(b);
+        return a0 < b1 && b0 < a1;
+    };
+    if (overlaps(x, last) || overlaps(w, last)) {
+        return false;
+    }
+    ws.x = x;
+    ws.w = w;
+    ws.n_used = (int)n_used;
+    ws.n = n_ops - 1;
+    return true;
+}
+
+static void ggml_vk_moe_weighted_sum(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * cgraph, int node_idx) {
+    vk_moe_weighted_sum ws;
+    const bool found = ggml_vk_moe_weighted_sum_nodes(ctx, cgraph, node_idx, ws);
+    GGML_ASSERT(found && ws.n == ctx->num_additional_fused_ops);
+    const ggml_tensor * dst = cgraph->nodes[node_idx + ws.n];
+
+    vk_pipeline pipeline = ctx->device->pipeline_moe_weighted_sum_f32;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, ws.x, true);
+    const vk_subbuffer w_buf = ggml_vk_tensor_subbuffer(ctx, ws.w, true);
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+
+    vk_op_moe_weighted_sum_push_constants pc = {
+        (uint32_t)ws.x->ne[0],
+        (uint32_t)ws.n_used,
+        (uint32_t)ws.x->ne[2],
+        (uint32_t)(get_misalign_bytes(ctx, ws.x) / sizeof(float)),
+        (uint32_t)(get_misalign_bytes(ctx, ws.w) / sizeof(float)),
+        (uint32_t)(get_misalign_bytes(ctx, dst) / sizeof(float)),
+    };
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, w_buf, d_buf }, pc,
+        { (uint32_t)ws.x->ne[0], (uint32_t)ws.x->ne[2], 1 });
 }
 
 // Each workgroup computes ROWS output rows of one token, with one subgroup per expert slot.
@@ -17382,7 +17499,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_MUL:
-        if (ctx->fused_quantize) {
+        if (ctx->fused_moe == VK_MOE_WEIGHTED_SUM) {
+            ggml_vk_moe_weighted_sum(ctx, compute_ctx, cgraph, node_idx);
+        } else if (ctx->fused_quantize) {
             ggml_vk_mul_mat(ctx, compute_ctx, cgraph, node_idx + 1);
         } else if (ctx->num_additional_fused_ops && !ctx->epilogue) {
             ggml_vk_snake_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
@@ -20139,11 +20258,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             vk_moe_down_sum moe_ds;
             const int moe_n = ggml_vk_moe_pattern(cgraph, i, moe, moe_ds);
             const bool moe_ok = moe_n > 0 && ggml_vk_moe_tensors_ok(ctx, cgraph, i, moe_n, moe, moe_ds);
+            vk_moe_weighted_sum moe_ws;
+            const bool moe_ws_ok = !moe_ok && ggml_vk_moe_weighted_sum_nodes(ctx, cgraph, i, moe_ws);
             // Generated epilogues take precedence over the hand-written fusions they overlap with, except the MoE kernels.
             // An epilogue on the first expert mat-vec would take the chain that the MoE kernel fuses as a whole.
-            const bool next_norm = !moe_ok && ggml_vk_can_fuse_rms_norm_next_norm(ctx, cgraph, i);
-            const bool fused_epilogue = !moe_ok && !next_norm && ggml_vk_fuse_epilogue(ctx, cgraph, i);
-            uint32_t num_adds = fused_epilogue || next_norm ? 0 : ggml_vk_fuse_multi_add(ctx, cgraph, i);
+            const bool next_norm = !moe_ok && !moe_ws_ok && ggml_vk_can_fuse_rms_norm_next_norm(ctx, cgraph, i);
+            const bool fused_epilogue = !moe_ok && !moe_ws_ok && !next_norm && ggml_vk_fuse_epilogue(ctx, cgraph, i);
+            uint32_t num_adds = fused_epilogue || next_norm || moe_ws_ok ? 0 : ggml_vk_fuse_multi_add(ctx, cgraph, i);
             if (fused_epilogue) {
                 const vk_epilogue & epilogue = *ctx->epilogue;
                 fusion_string = (vk_perf_logger_enabled || ctx->device->fusion_stats_enabled.load(std::memory_order_relaxed)) ?
@@ -20184,6 +20305,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_moe = moe;
                 std::fill_n(op_srcs_fused_elementwise, moe_n + 1, false);
                 fusion_string = moe == VK_MOE_GATE_UP ? "MOE_GATE_UP" : "MOE_DOWN_SUM";
+            } else if (moe_ws_ok) {
+                ctx->num_additional_fused_ops = moe_ws.n;
+                ctx->fused_moe = VK_MOE_WEIGHTED_SUM;
+                std::fill_n(op_srcs_fused_elementwise, moe_ws.n + 1, false);
+                fusion_string = "MOE_WEIGHTED_SUM";
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID, GGML_OP_MUL })) {
                 ctx->num_additional_fused_ops = 2;
                 fusion_string = "MUL_MAT_ID_ADD_ID_MUL";

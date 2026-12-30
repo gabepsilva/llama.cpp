@@ -213,6 +213,7 @@ enum vk_moe_fusion {
     VK_MOE_NONE,
     VK_MOE_GATE_UP,
     VK_MOE_DOWN_SUM,
+    VK_MOE_WEIGHTED_SUM,
 };
 
 // The node sequences of the fused MoE kernels, as llama-graph builds them. The down projection and expert sum has a
@@ -1232,6 +1233,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_silu_f32;
     vk_pipeline pipeline_ssm_conv_bias_silu_f32;
     vk_pipeline pipeline_dflash2_conv_f32;
+    vk_pipeline pipeline_moe_weighted_sum_f32;
     std::map<vk_moe_vec_key, vk_pipeline> pipeline_moe_vec;
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
