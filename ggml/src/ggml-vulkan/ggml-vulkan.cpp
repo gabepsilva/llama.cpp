@@ -1,5 +1,8 @@
 #include "ggml-vulkan-common.h"
 
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <numeric>
 
 #define GGML_COMMON_DECL_CPP
@@ -2430,6 +2433,41 @@ std::string ggml_vk_shader_recipe(const vk_device & device, size_t size, const c
     return recipe;
 }
 
+static std::filesystem::path ggml_vk_spirv_cache_dir() {
+    if (getenv("GGML_VK_DISABLE_SHADER_CACHE") != nullptr) {
+        return {};
+    }
+    std::filesystem::path base;
+    if (const char * dir = getenv("GGML_VK_SHADER_CACHE_DIR"); dir && dir[0]) {
+        base = dir;
+    } else if (const char * xdg = getenv("XDG_CACHE_HOME"); xdg && xdg[0]) {
+        base = std::filesystem::path(xdg) / "ggml-vulkan-spirv";
+    } else if (const char * home = getenv("HOME"); home && home[0]) {
+        base = std::filesystem::path(home) / ".cache" / "ggml-vulkan-spirv";
+    } else {
+        return {};
+    }
+    const char * src_hash = ggml_vk_embedded_shader_sources_hash();
+    return base / std::string(src_hash, 16);
+}
+
+static std::string ggml_vk_spirv_cache_key(const std::string & key) {
+    uint64_t h1 = 14695981039346656037ULL;
+    uint64_t h2 = 1099511628211ULL ^ 0x9e3779b97f4a7c15ULL;
+    const char * src_hash = ggml_vk_embedded_shader_sources_hash();
+    for (const char * p = src_hash; *p; ++p) {
+        h1 = (h1 ^ uint8_t(*p)) * 1099511628211ULL;
+        h2 = (h2 * 1315423911ULL) ^ (uint8_t(*p) + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2));
+    }
+    for (unsigned char c : key) {
+        h1 = (h1 ^ c) * 1099511628211ULL;
+        h2 = (h2 * 1315423911ULL) ^ (c + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2));
+    }
+    char buf[33];
+    std::snprintf(buf, sizeof(buf), "%016llx%016llx", (unsigned long long) h1, (unsigned long long) h2);
+    return std::string(buf, 32);
+}
+
 // Pipeline specializations and devices share the SPIR-V for a shader recipe and its epilogue.
 const vk_compiled_shader & ggml_vk_cached_shader(size_t size, const char * data, bool optimize, const std::string & epilogue, size_t n_slots) {
     struct entry {
@@ -2438,12 +2476,46 @@ const vk_compiled_shader & ggml_vk_cached_shader(size_t size, const char * data,
     };
     static std::mutex mutex;
     static std::unordered_map<std::string, entry> cache;
+    const std::string key = std::string(data, size) + (optimize ? '1' : '0') + std::to_string(n_slots) + '\n' + epilogue;
     entry * e;
     {
         std::lock_guard<std::mutex> guard(mutex);
-        e = &cache[std::string(data, size) + (optimize ? '1' : '0') + std::to_string(n_slots) + '\n' + epilogue];
+        e = &cache[key];
     }
-    std::call_once(e->once, [&] { e->shader = ggml_vk_compile_variant(size, data, optimize, epilogue, n_slots); });
+    std::call_once(e->once, [&] {
+        const std::filesystem::path dir = ggml_vk_spirv_cache_dir();
+        std::filesystem::path file_path;
+        if (!dir.empty()) {
+            file_path = dir / (ggml_vk_spirv_cache_key(key) + ".spv");
+            std::ifstream in(file_path, std::ios::binary | std::ios::ate);
+            if (in) {
+                const std::streamsize fsize = in.tellg();
+                if (fsize >= 20 && (fsize % 4) == 0) {
+                    std::vector<uint32_t> words((size_t) fsize / 4);
+                    in.seekg(0, std::ios::beg);
+                    if (in.read(reinterpret_cast<char *>(words.data()), fsize) && words[0] == 0x07230203u) {
+                        e->shader.spirv = std::move(words);
+                        return;
+                    }
+                }
+            }
+        }
+        e->shader = ggml_vk_compile_variant(size, data, optimize, epilogue, n_slots);
+        if (!file_path.empty() && !e->shader.spirv.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(dir, ec);
+            static std::atomic<uint64_t> tmp_seq { 0 };
+            const std::filesystem::path tmp = file_path.string() + ".tmp." + std::to_string(tmp_seq++);
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (out.write(reinterpret_cast<const char *>(e->shader.spirv.data()), e->shader.spirv.size() * sizeof(uint32_t)) && out.good()) {
+                out.close();
+                std::filesystem::rename(tmp, file_path, ec);
+            }
+            if (ec) {
+                std::filesystem::remove(tmp, ec);
+            }
+        }
+    });
     return e->shader;
 }
 
@@ -5761,7 +5833,7 @@ static void ggml_vk_weight_prefetch_init(vk_device & device, uint32_t queue_fami
         fence = device->device.createFence({});
     }
 
-    const auto spirv = ggml_vk_compile_variant(prefetch_weights_len, prefetch_weights_data, true).spirv;
+    const auto & spirv = ggml_vk_cached_shader(prefetch_weights_len, prefetch_weights_data, true).spirv;
     pf->shader = device->device.createShaderModule({ {}, spirv.size() * sizeof(uint32_t), spirv.data() });
     const vk::PushConstantRange range { vk::ShaderStageFlagBits::eCompute, 0, sizeof(vk_weight_prefetch::push_constants) };
     pf->layout = device->device.createPipelineLayout({ {}, {}, range });
