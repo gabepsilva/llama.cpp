@@ -7847,6 +7847,8 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
     } else if (ctx->device->architecture == vk_device_architecture::AMD_RDNA2 && b_type == GGML_TYPE_Q8_1 && m <= mul_mat_vec_large_wg_max_rows &&
                a_type != GGML_TYPE_IQ1_S && a_type != GGML_TYPE_IQ1_M && a_type != GGML_TYPE_MXFP4) { // the tables of these types need too much shared memory
         dmmv_wg = DMMV_WG_SIZE_LARGE;
+    } else if (ctx->device->architecture == vk_device_architecture::AMD_RDNA2 && !ggml_is_quantized(a_type) && m <= 512 && k >= 1024) {
+        dmmv_wg = DMMV_WG_SIZE_LARGE;
     }
 
     const size_t dst_idx = d_type == GGML_TYPE_BF16;
