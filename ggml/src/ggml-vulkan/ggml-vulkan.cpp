@@ -16413,9 +16413,10 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     uint32_t nrows = ggml_nrows(src0);
     uint32_t k = dst->ne[0];
 
-    // tournament path is faster where it fits; use radix-select only past its k limit
+    // tournament path is faster where it fits; use radix-select past its k limit or for large prefill batches to avoid multi-pass scratch allocation
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
+    const bool prefer_radix = ctx->device->pipeline_topk_radix_f32 != nullptr && k >= 512 && ncols >= 8192 && nrows >= 64;
+    if (prefer_radix || k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
         GGML_ASSERT(pipeline != nullptr);
 
