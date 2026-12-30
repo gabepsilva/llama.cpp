@@ -11821,7 +11821,7 @@ static bool ggml_vk_use_mul_mat_vec_id(const vk_device & device, const ggml_tens
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * ids  = dst->src[2];
     bool use_vec_id = ids->ne[1] <= 8;
-    if (!device->coopmat2) {
+    if (!device->coopmat2 && ggml_vk_get_mmid_rows_pipeline(device, dst) == nullptr) {
         // Tiled mul_mat_id is slow at low batch without coopmat2; keep the
         // vector path while the routed density is low.
         const int64_t n_tokens  = ids->ne[1];
