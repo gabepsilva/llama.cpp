@@ -49,7 +49,7 @@ const uint SPLIT = BLOCK_SIZE / NUM_ROWS;
 #define SCALE_STEPS 2
 #endif
 
-#if !defined(DATA_A_Q2_K) && !defined(DATA_A_Q3_K) && !defined(DATA_A_Q6_K) && !defined(DATA_A_Q2_0) && !defined(DATA_A_IQ4_XS)
+#if !defined(DATA_A_Q2_K) && !defined(DATA_A_Q3_K) && !defined(DATA_A_Q6_K) && !defined(DATA_A_Q2_0) && !defined(DATA_A_IQ4_XS) && !defined(DATA_A_Q8_0)
 #define UINT_SUMS
 #define SUM_TYPE uint
 #else
@@ -77,7 +77,35 @@ float start_scaled;
 shared float partial[SPLIT][TOTAL_COLS][NUM_ROWS];
 #endif
 
+#if defined(DATA_A_Q8_0)
+#define DIRECT_Q8_0_LOAD
+#endif
+
 #include "mul_mat_vecq_block.glsl"
+
+#if defined(DIRECT_Q8_0_LOAD)
+uint q8_word(const uint row, const uint block, const uint num_blocks, const uint j) {
+    if (REORDERED) {
+        const uint r = row % 32, base = (row / 32 * num_blocks + block) * (8 * 272);
+        return data_a_words[base + (j / 4) * 128 + r * 4 + j % 4];
+    }
+    return data_a_words[(row * num_blocks + block) * 68 + j];
+}
+
+void load_block(const uint row, const uint block, const uint num_blocks) {
+    FOR(p, 4) {
+        const uint o = 17 * p;
+        uint u[9];
+        FOR(k, 9) u[k] = q8_word(row, block, num_blocks, o + k);
+        scales[2 * p] = unpackHalf2x16(u[0]).x;
+        FOR(k, 4) q[4 * p + 0][k] = (u[k] >> 16) | (u[k + 1] << 16);
+        FOR(k, 4) q[4 * p + 1][k] = (u[4 + k] >> 16) | (u[5 + k] << 16);
+        scales[2 * p + 1] = unpackHalf2x16(u[8] >> 16).x;
+        FOR(k, 4) q[4 * p + 2][k] = q8_word(row, block, num_blocks, o + 9 + k);
+        FOR(k, 4) q[4 * p + 3][k] = q8_word(row, block, num_blocks, o + 13 + k);
+    }
+}
+#endif
 
 // For Q3_K, the sums of 16 products must fit in 16 bits without a sign.
 #if defined(DATA_A_Q3_K)
@@ -237,6 +265,9 @@ void unpack32(const uint e) {
 void unpack_block() {
     d.x = unpackHalf2x16(w[0]).x;
     REPEAT8(unpack32);
+}
+#elif defined(DATA_A_Q8_0)
+void unpack_block() {
 }
 #elif defined(DATA_A_Q2_0)
 void unpack_step(const uint i) {
@@ -420,7 +451,7 @@ void add_block(const uint part, const uint first_col) {
 #else
         float r = s[c];
 #endif
-#if !defined(DATA_A_IQ4_XS) && !defined(DATA_A_Q2_0) // their scales contain it
+#if !defined(DATA_A_IQ4_XS) && !defined(DATA_A_Q2_0) && !defined(DATA_A_Q8_0) // their scales contain it
         r *= d.x;
 #endif
 #if defined(DATA_A_Q2_K) || defined(DATA_A_Q4_K)
@@ -463,8 +494,10 @@ void main() {
         ib = first_col / NUM_COLS * num_blocks + i;
         load_block(min(row, p.stride_d - 1), i, num_blocks);
         unpack_block();
+#if defined(UINT_SUMS) || defined(DATA_A_Q3_K)
         start = 0;
         FOR(k, 4) start = dot4(scale_bytes[k], 0x01010101, start);
+#endif
 #if defined(HALF_WEIGHTS)
         d.x *= 2;
         start_scaled = float(start) * -32768.0 * d.x;

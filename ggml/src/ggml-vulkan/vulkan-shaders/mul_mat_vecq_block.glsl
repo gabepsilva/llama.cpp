@@ -46,13 +46,16 @@ layout (binding = 0) readonly buffer A_WORDS {uint data_a_words[];};
 // The weights have the order that ggml_vk_reorder_weights makes: 4 words of each of 32 rows side by side, and each field starts a word.
 layout (constant_id = 4) const bool REORDERED = false;
 
+#if !defined(DIRECT_Q8_0_LOAD)
 uint w[NUM_WORDS]; // the weight block
 uint odd;          // 1 if the block starts in the middle of the first word
+#endif
 uint ib;           // the activation block
 
 int32_t t[NUM_COLS]; // sums of products
 int32_t m[NUM_COLS]; // sums of mins
 
+#if !defined(DIRECT_Q8_0_LOAD)
 void load_block(const uint row, const uint block, const uint num_blocks) {
     if (REORDERED) {
         const uint r = row % 32, base = (row / 32 * num_blocks + block) * (8 * BLOCK_BYTES), full = BLOCK_BYTES / 4;
@@ -80,6 +83,7 @@ uint field(const uint i) {
     if (REORDERED) return w[i];
     return uint(((uint64_t(w[i + 1]) << 32) | w[i]) >> (FIELD_SHIFT + 16 * odd));
 }
+#endif
 
 uint bits(const uint x, const uint o, const uint n) {
     return bitfieldExtract(x, int(o), int(n));
