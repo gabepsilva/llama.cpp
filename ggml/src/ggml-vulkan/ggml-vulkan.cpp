@@ -4638,7 +4638,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
 
         // a workgroup computes 16 or 32 columns, the dispatch computes all rows of 64 columns before it starts the next columns
-        const auto wg_cols = [](ggml_type type, bool wide) { return wide && type == GGML_TYPE_IQ3_S ? 32u : 16u; };
+        const auto wg_cols = [](ggml_type type, bool wide) { return wide && (type == GGML_TYPE_IQ3_S || type == GGML_TYPE_Q8_0) ? 32u : 16u; };
 #define CREATE_MAT_VEC_COLS(TYPE, NAME) \
         for (uint32_t reordered : { 0, 1 }) for (uint32_t wide : { 0, 1 }) \
         ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_cols[TYPE][reordered][wide], "mul_mat_vec_" #NAME "_q8_x8_cols", mul_mat_vec_ ## NAME ## _q8_x8_cols_len, mul_mat_vec_ ## NAME ## _q8_x8_cols_data, \
