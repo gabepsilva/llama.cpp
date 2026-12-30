@@ -19761,6 +19761,16 @@ static void ggml_vk_compile_mul_mat_shaders(ggml_backend_vk_context * ctx, const
     ggml_vk_compile_epilogues(ctx, cgraph, vec_nodes);
 }
 
+static bool ggml_vk_is_small_batch(const ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_MUL_MAT && ggml_is_quantized(node->src[0]->type) && ggml_nrows(node->src[1]) > 24) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -19937,6 +19947,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     // small graphs gain nothing from splitting, each submit costs CPU time
     uint64_t flops_per_submit = ctx->last_total_flops < 1'000'000'000ULL ? 0 :
         std::clamp(ctx->last_total_flops / 40u, std::min<uint64_t>(100'000'000ULL, flops_cap), flops_cap);
+
+    // The limit on nodes keeps long batches below the timeout. A graph with few tokens is short, there each submit only costs time.
+    const uint32_t max_nodes_per_submit = ctx->device->max_nodes_per_submit * (ggml_vk_is_small_batch(cgraph) ? 5 : 1);
 
     auto const submit_after = [&](int start, int end) {
         if (ctx->device->serialize_submissions && !ctx->device->device_lost) {
@@ -20297,7 +20310,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
         bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
-        bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
+        bool submit = (submitted_nodes >= max_nodes_per_submit) ||
                       (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
                       (i + ctx->num_additional_fused_ops >= last_node) ||
                       (almost_ready && !ctx->almost_ready_fence_pending);
