@@ -91,7 +91,7 @@ int32_t dot4(const uint q, const int32_t y, const int32_t sum) {
 
 // Loads that start after the first products of the previous step overlap the other products.
 // The types with small tables have more subgroups in flight, for them this is slower.
-#if defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_Q2_0) || (defined(DATA_A_IQ3_S) && NUM_COLS == 8)
+#if defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_Q2_0) || ((defined(DATA_A_IQ3_S) || defined(DATA_A_Q2_K) || defined(DATA_A_Q6_K)) && NUM_COLS == 8)
 const bool LOAD_AHEAD = false;
 #else
 const bool LOAD_AHEAD = true;
