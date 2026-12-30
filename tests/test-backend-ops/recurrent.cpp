@@ -37,6 +37,31 @@ struct test_ssm_conv : public test_case {
     }
 };
 
+// GGML_OP_DFLASH2_CONV
+struct test_dflash2_conv : public test_case {
+    const int64_t hidden_size;
+    const int32_t block_size;
+    const int64_t n_blocks;
+    const int32_t kernel_size;
+    const int32_t group_size;
+    const int32_t side;
+
+    std::string vars() override {
+        return VARS_TO_STR6(hidden_size, block_size, n_blocks, kernel_size, group_size, side);
+    }
+
+    test_dflash2_conv(int64_t hidden_size, int32_t block_size, int64_t n_blocks, int32_t kernel_size, int32_t group_size, int32_t side)
+        : hidden_size(hidden_size), block_size(block_size), n_blocks(n_blocks), kernel_size(kernel_size), group_size(group_size), side(side) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_tokens = block_size * n_blocks;
+        ggml_tensor * hidden  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden_size, n_tokens);
+        ggml_tensor * dynamic = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * kernel_size * (hidden_size / group_size), n_tokens);
+        ggml_tensor * base    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hidden_size, kernel_size, 2);
+        return ggml_dflash2_conv(ctx, hidden, dynamic, base, block_size, kernel_size, group_size, side);
+    }
+};
+
 // GGML_OP_SSM_SCAN
 // xbc_graph: x, B and C are views of one tensor with rows [xbc_off | x | B | C | pad], as in the Mamba-2 graph.
 // off: s, dt, A and ids start off elements into their tensors.
@@ -540,6 +565,14 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}));
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {4 - 1 + 64, 1024, 2, 1}, {4, 1024, 1, 1}));
 
+
+    for (int32_t side : {0, 1}) {
+        for (int64_t n_blocks : {1, 3}) {
+            test_cases.emplace_back(new test_dflash2_conv(6656, 8, n_blocks, 4, 64, side));
+            test_cases.emplace_back(new test_dflash2_conv(1200, 16, n_blocks, 3, 48, side));
+            test_cases.emplace_back(new test_dflash2_conv(256, 2, n_blocks, 4, 1, side)); // more taps than positions
+        }
+    }
 
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 64, 112, 2, 32, 4)); // Zamba2 (real hparams: d_inner=7168, dt_rank=112, n_group=2 -> head_dim=7168/112=64)

@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <random>
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -2504,8 +2505,8 @@ const vk_compiled_shader & ggml_vk_cached_shader(size_t size, const char * data,
         if (!file_path.empty() && !e->shader.spirv.empty()) {
             std::error_code ec;
             std::filesystem::create_directories(dir, ec);
-            static std::atomic<uint64_t> tmp_seq { 0 };
-            const std::filesystem::path tmp = file_path.string() + ".tmp." + std::to_string(tmp_seq++);
+            // servers that start at the same time must not write to the same file
+            const std::filesystem::path tmp = file_path.string() + ".tmp." + std::to_string(std::random_device{}());
             std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
             if (out.write(reinterpret_cast<const char *>(e->shader.spirv.data()), e->shader.spirv.size() * sizeof(uint32_t)) && out.good()) {
                 out.close();
