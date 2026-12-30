@@ -1,0 +1,86 @@
+#version 450
+
+// Runs on a second queue next to a graph and reads the weights of its next products into the last level cache.
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+const uint LINE  = 64;
+const uint LOADS = 4;
+const uint CHUNK = LOADS * 32 * LINE;
+
+// bounds the run time if the graph stops
+const uint MAX_SPINS = 300000;
+
+struct Product {
+    uint64_t address;
+    uint first_chunk;
+    uint group_first_chunk; // of all products that run at the same time
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Products { Product p[]; };
+// 2 k + 1 when product k has started, 2 k + 2 when it has finished
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Progress { uint position; uint unused_sum; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Cursor { uint chunk; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Data { uint d; };
+
+layout(push_constant) uniform parameter {
+    Products products; // one more than count, it has the number of chunks
+    Progress progress;
+    Cursor cursor;
+    uint first_position;
+    uint count;
+    uint window; // chunks to read ahead
+} pc;
+
+void main() {
+    const uint n_chunks = pc.products.p[pc.count].first_chunk;
+    uint sum = 0;
+    uint product = 0;
+    uint chunk = 0;
+    bool has_chunk = false;
+
+    for (uint spins = 0; spins < MAX_SPINS; spins++) {
+        uint position = 0;
+        if (subgroupElect()) {
+            position = uint(max(int(pc.progress.position - pc.first_position), 0));
+            if (!has_chunk) {
+                chunk = atomicAdd(pc.cursor.chunk, 1);
+            }
+        }
+        position = subgroupBroadcastFirst(position);
+        chunk = subgroupBroadcastFirst(chunk);
+        has_chunk = true;
+
+        const uint unfinished = position / 2;
+        if (unfinished >= pc.count || chunk >= n_chunks) {
+            break;
+        }
+        if (chunk >= pc.products.p[unfinished].group_first_chunk + pc.window) {
+            continue;
+        }
+        has_chunk = false;
+        while (chunk >= pc.products.p[product + 1].first_chunk) {
+            product++;
+        }
+        if (position > 2 * product) {
+            // too late for this product
+            atomicMax(pc.cursor.chunk, pc.products.p[product + 1].first_chunk);
+            continue;
+        }
+        const uint64_t address = pc.products.p[product].address + uint64_t(chunk - pc.products.p[product].first_chunk) * CHUNK + gl_SubgroupInvocationID * LINE;
+        uint v[LOADS];
+        [[unroll]] for (uint i = 0; i < LOADS; i++) {
+            v[i] = Data(address + i * 32 * LINE).d;
+        }
+        [[unroll]] for (uint i = 0; i < LOADS; i++) {
+            sum |= v[i];
+        }
+    }
+    pc.progress.unused_sum = sum;
+}

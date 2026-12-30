@@ -5741,6 +5741,157 @@ static bool ggml_vk_integer_dot_broken(vk::DriverId driver_id, uint32_t device_i
     return driver_id == vk::DriverId::eMesaTurnip && (device_id >> 24) == 6;
 }
 
+static bool ggml_vk_graph_reuse_enabled(ggml_backend_vk_context * ctx);
+
+// The 128 MB cache of Navi 21 holds the weights of two large products.
+static bool ggml_vk_supports_weight_prefetch(const vk_device & device) {
+    const uint32_t id = device->properties.deviceID;
+    return device->architecture == AMD_RDNA2 && id >= 0x73A0 && id <= 0x73BF && device->driver_id == vk::DriverId::eMesaRadv && !device->uma &&
+           device->subgroup_size_control && device->subgroup_ballot &&
+           getenv("GGML_VK_DISABLE_WEIGHT_PREFETCH") == nullptr;
+}
+
+static void ggml_vk_weight_prefetch_init(vk_device & device, uint32_t queue_family_index) {
+    auto pf = std::make_unique<vk_weight_prefetch>();
+    pf->queue = device->device.getQueue2({ device->has_internally_synchronized_queues ? eInternallySynchronizedKHR : vk::DeviceQueueCreateFlags(), queue_family_index, 1 });
+    pf->pool = device->device.createCommandPool({ vk::CommandPoolCreateFlagBits::eResetCommandBuffer, queue_family_index });
+    const auto cmds = device->device.allocateCommandBuffers({ pf->pool, vk::CommandBufferLevel::ePrimary, vk_weight_prefetch::slots });
+    std::copy(cmds.begin(), cmds.end(), pf->cmds.begin());
+    for (auto & fence : pf->fences) {
+        fence = device->device.createFence({});
+    }
+
+    const auto spirv = ggml_vk_compile_variant(prefetch_weights_len, prefetch_weights_data, true).spirv;
+    pf->shader = device->device.createShaderModule({ {}, spirv.size() * sizeof(uint32_t), spirv.data() });
+    const vk::PushConstantRange range { vk::ShaderStageFlagBits::eCompute, 0, sizeof(vk_weight_prefetch::push_constants) };
+    pf->layout = device->device.createPipelineLayout({ {}, {}, range });
+    const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup { 32 };
+    const vk::PipelineShaderStageCreateInfo stage { vk::PipelineShaderStageCreateFlagBits::eRequireFullSubgroups, vk::ShaderStageFlagBits::eCompute, pf->shader, "main", nullptr, &subgroup };
+    pf->pipeline = device->device.createComputePipeline(nullptr, { {}, stage, pf->layout }).value;
+
+    const auto flags = vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+    pf->progress = ggml_vk_create_buffer_check(device, 256 * (vk_weight_prefetch::slots + 1), flags);
+    pf->products = ggml_vk_create_buffer_check(device, vk_weight_prefetch::slots * (vk_weight_prefetch::max_products + 1) * sizeof(vk_prefetch_product), flags);
+    memset(pf->progress->ptr, 0, pf->progress->size);
+    device->weight_prefetch = std::move(pf);
+}
+
+static void ggml_vk_weight_prefetch_destroy(vk_device_struct & device) {
+    auto & pf = device.weight_prefetch;
+    if (!pf) {
+        return;
+    }
+    ggml_vk_destroy_buffer(pf->progress);
+    ggml_vk_destroy_buffer(pf->products);
+    device.device.destroyPipeline(pf->pipeline);
+    device.device.destroyPipelineLayout(pf->layout);
+    device.device.destroyShaderModule(pf->shader);
+    for (auto & fence : pf->fences) {
+        device.device.destroyFence(fence);
+    }
+    device.device.destroyCommandPool(pf->pool);
+    pf.reset();
+}
+
+// The shader can still read the weights of a finished graph, so wait before these are freed.
+static void ggml_vk_weight_prefetch_wait(vk_device & device) {
+    vk_weight_prefetch * pf = device->weight_prefetch.get();
+    if (!pf || device->device_lost) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(pf->mutex);
+    for (uint32_t i = 0; i < vk_weight_prefetch::slots; i++) {
+        if (pf->submitted[i]) {
+            VK_CHECK(device->device.waitForFences({ pf->fences[i] }, true, UINT64_MAX), "weight prefetch", device);
+        }
+    }
+}
+
+static void ggml_vk_weight_prefetch_graph(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph) {
+    ctx->prefetch_product.clear();
+    ctx->prefetch_running = -1;
+    vk_weight_prefetch * pf = ctx->device->weight_prefetch.get();
+    // a replayed graph would write old positions
+    if (!pf || ggml_vk_graph_reuse_enabled(ctx)) {
+        return;
+    }
+
+    std::vector<int32_t> node_product(cgraph->n_nodes, -1);
+    std::vector<vk_prefetch_product> products;
+    const ggml_tensor * input = nullptr;
+    uint32_t chunks = 0;
+    uint32_t group_first_chunk = 0;
+    for (int i = 0; i < cgraph->n_nodes && products.size() < vk_weight_prefetch::max_products; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op != GGML_OP_MUL_MAT || !ggml_is_quantized(node->src[0]->type) || node->src[1]->ne[1] > vk_weight_prefetch::max_cols || ggml_nbytes(node->src[0]) < (256 << 10)) {
+            continue;
+        }
+        const ggml_tensor * weights = node->src[0];
+        const auto * buf_ctx = (const ggml_backend_vk_buffer_context *) weights->buffer->context;
+        // products with the same input run at the same time
+        if (input != node->src[1]) {
+            input = node->src[1];
+            group_first_chunk = chunks;
+        }
+        node_product[i] = products.size();
+        products.push_back({ buf_ctx->dev_buffer->bda_addr + vk_tensor_offset(weights) + weights->view_offs, chunks, group_first_chunk });
+        // larger weights would replace the others in the cache
+        if (ggml_nbytes(weights) <= (100 << 20)) {
+            chunks += ggml_nbytes(weights) / vk_weight_prefetch::chunk_size;
+        }
+    }
+    // for a small graph, this costs more than it gains
+    if (products.size() < 8) {
+        return;
+    }
+    const uint32_t count = products.size();
+    products.push_back({ 0, chunks, chunks });
+
+    std::lock_guard<std::mutex> lock(pf->mutex);
+    const uint32_t slot = pf->next_slot++ % vk_weight_prefetch::slots;
+    if (pf->submitted[slot]) {
+        VK_CHECK(ctx->device->device.waitForFences({ pf->fences[slot] }, true, UINT64_MAX), "weight prefetch", ctx->device);
+        ctx->device->device.resetFences({ pf->fences[slot] });
+    }
+    const size_t products_offset = slot * (vk_weight_prefetch::max_products + 1) * sizeof(vk_prefetch_product);
+    memcpy((uint8_t *) pf->products->ptr + products_offset, products.data(), products.size() * sizeof(vk_prefetch_product));
+    const size_t cursor_offset = 256 * (slot + 1);
+    memset((uint8_t *) pf->progress->ptr + cursor_offset, 0, sizeof(uint32_t));
+
+    const vk_weight_prefetch::push_constants pc {
+        pf->products->bda_addr + products_offset, pf->progress->bda_addr, pf->progress->bda_addr + cursor_offset, pf->next_position, count, vk_weight_prefetch::window };
+    vk::CommandBuffer cmd = pf->cmds[slot];
+    cmd.begin({ vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
+    cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pf->pipeline);
+    cmd.pushConstants(pf->layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
+    cmd.dispatch(vk_weight_prefetch::workgroups, 1, 1);
+    cmd.end();
+    vk::SubmitInfo submit;
+    submit.setCommandBuffers(cmd);
+    pf->queue.submit(submit, pf->fences[slot]);
+    pf->submitted[slot] = true;
+
+    ctx->prefetch_product = std::move(node_product);
+    ctx->prefetch_position = pf->next_position;
+    pf->next_position += 2 * count;
+}
+
+// These tell the prefetch shader where the graph is. The driver writes a small update without waiting for other work.
+static void ggml_vk_weight_prefetch_started(ggml_backend_vk_context * ctx, vk_context & subctx, int node_idx) {
+    if (!ctx->prefetch_product.empty() && ctx->prefetch_product[node_idx] >= 0) {
+        ctx->prefetch_running = ctx->prefetch_product[node_idx];
+        subctx->s->buffer->buf.updateBuffer<uint32_t>(ctx->device->weight_prefetch->progress->buffer, 0, ctx->prefetch_position + 2 * ctx->prefetch_running + 1);
+    }
+}
+
+// call it after a barrier
+static void ggml_vk_weight_prefetch_finished(ggml_backend_vk_context * ctx, vk_context & subctx) {
+    if (ctx->prefetch_running >= 0) {
+        subctx->s->buffer->buf.updateBuffer<uint32_t>(ctx->device->weight_prefetch->progress->buffer, 0, ctx->prefetch_position + 2 * ctx->prefetch_running + 2);
+        ctx->prefetch_running = -1;
+    }
+}
+
 vk_device ggml_vk_get_device(size_t idx) {
     VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
 
@@ -6289,8 +6440,11 @@ vk_device ggml_vk_get_device(size_t idx) {
                                                 eInternallySynchronizedKHR :
                                                 vk::DeviceQueueCreateFlags();
 
+        const bool weight_prefetch = ggml_vk_supports_weight_prefetch(device) && device_features2.features.shaderInt64 && vk12_features.bufferDeviceAddress &&
+                                     compute_queue_family_index != transfer_queue_family_index && queue_family_props[compute_queue_family_index].queueCount > 1;
+
         if (compute_queue_family_index != transfer_queue_family_index) {
-            device_queue_create_infos.push_back({queue_flags, compute_queue_family_index, 1, priorities});
+            device_queue_create_infos.push_back({queue_flags, compute_queue_family_index, weight_prefetch ? 2u : 1u, priorities});
             device_queue_create_infos.push_back({queue_flags, transfer_queue_family_index, 1, priorities + 1});
         } else if(!device->single_queue) {
             device_queue_create_infos.push_back({queue_flags, compute_queue_family_index, 2, priorities});
@@ -6849,6 +7003,10 @@ vk_device ggml_vk_get_device(size_t idx) {
             device->transfer_queue = ggml_vk_create_aliased_queue(device, device->compute_queue);
 
             device->async_use_transfer_queue = false;
+        }
+
+        if (weight_prefetch) {
+            ggml_vk_weight_prefetch_init(device, compute_queue_family_index);
         }
 
         device->fence = device->device.createFence({});
@@ -9318,7 +9476,7 @@ vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_t
 static void ggml_vk_prefetch_weights(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * cgraph, int node_idx) {
     const uint64_t size = 3 << 20;
     vk_pipeline pipeline = ctx->device->pipeline_prefetch;
-    if (!pipeline) {
+    if (!pipeline || !ctx->prefetch_product.empty()) {
         return;
     }
     for (int i = node_idx + 1; i < std::min(node_idx + 16, cgraph->n_nodes); ++i) {
@@ -9497,6 +9655,8 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
             ctx->prealloc_y_last_k_padded = false;
         }
     }
+
+    ggml_vk_weight_prefetch_started(ctx, subctx, node_idx);
 
     // For batch_n, the A matrix is the same for each batch, and B/D use the row stride as the batch stride
     uint32_t stride_batch_x = batch_n ? 0 : (qx_needs_dequant ? ne00*ne01 : ggml_vk_batch_stride(src0));
@@ -17029,6 +17189,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                 ggml_vk_sync_buffers(ctx, compute_ctx);
             }
         }
+        if (need_sync) {
+            ggml_vk_weight_prefetch_finished(ctx, compute_ctx);
+        }
         // Add all fused nodes to the unsynchronized lists.
         const bool expensive = ggml_vk_get_node_flops(node) > 0 || ctx->fused_quantize;
         for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1; ++i) {
@@ -17752,6 +17915,7 @@ bool ggml_backend_buffer_is_vk(ggml_backend_buffer_t buffer) {
 void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     VK_LOG_MEMORY("ggml_backend_vk_buffer_free_buffer()");
     ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *)buffer->context;
+    ggml_vk_weight_prefetch_wait(ctx->dev_buffer->device);
     ggml_vk_destroy_buffer(ctx->dev_buffer);
     delete ctx;
 }
@@ -19743,6 +19907,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         // zero the partial sums with a GPU command, so that a capture includes it
         compute_ctx->s->buffer->buf.fillBuffer(ctx->prealloc_add_rms_partials->buffer, 0, ctx->prealloc_size_add_rms_partials, 0);
     }
+    ggml_vk_weight_prefetch_graph(ctx, cgraph);
     // Order each graph, including a replay, after the previous graph's buffer accesses.
     compute_ctx = ggml_vk_get_compute_ctx(ctx);
     ggml_vk_sync_buffers(ctx, compute_ctx);
@@ -22229,6 +22394,7 @@ vk_device_struct::~vk_device_struct() {
 
     device.destroyFence(fence);
 
+    ggml_vk_weight_prefetch_destroy(*this);
     ggml_vk_destroy_buffer(sync_staging);
     ggml_vk_destroy_buffer(iq_grid_buf);
 

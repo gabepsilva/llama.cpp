@@ -817,6 +817,46 @@ static constexpr std::array<ggml_type, 9> lightning_indexer_k_types = {
 
 class vk_memory_logger;
 
+// same layout as in prefetch_weights.comp
+struct vk_prefetch_product {
+    uint64_t address;
+    uint32_t first_chunk;
+    uint32_t group_first_chunk;
+};
+
+// Reads the weights of the next products on a second compute queue, so that they are in the last level cache.
+struct vk_weight_prefetch {
+    static constexpr uint32_t max_cols     = 8;  // more columns are limited by the math, and the reads slow them down
+    static constexpr uint32_t workgroups   = 48; // more reads at a time delay the reads of the graph
+    static constexpr uint32_t chunk_size   = 4 * 32 * 64;
+    static constexpr uint32_t window       = (112u << 20) / chunk_size; // a little less than the 128 MB cache
+    static constexpr uint32_t slots        = 8;
+    static constexpr uint32_t max_products = 1023;
+
+    struct push_constants {
+        uint64_t products;
+        uint64_t progress;
+        uint64_t cursor;
+        uint32_t first_position;
+        uint32_t count;
+        uint32_t window;
+    };
+
+    std::mutex mutex;
+    vk::Queue queue;
+    vk::CommandPool pool;
+    std::array<vk::CommandBuffer, slots> cmds;
+    std::array<vk::Fence, slots> fences;
+    std::array<bool, slots> submitted {};
+    vk::ShaderModule shader;
+    vk::PipelineLayout layout;
+    vk::Pipeline pipeline;
+    vk_buffer progress; // position, unused sum, and a cursor for each slot
+    vk_buffer products; // a list for each slot
+    uint32_t next_slot = 0;
+    uint32_t next_position = 0;
+};
+
 struct vk_device_struct {
     std::recursive_mutex mutex;
     std::mutex queue_submit_mutex;
@@ -1074,6 +1114,7 @@ struct vk_device_struct {
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add[2][2][2];
     vk_pipeline pipeline_rms_norm_mul_add_norm_mul_f32; // RDNA2 only
     vk_pipeline pipeline_prefetch; // discrete RDNA2 only
+    std::unique_ptr<vk_weight_prefetch> weight_prefetch; // null if the device does not use it
     vk_pipeline pipeline_rms_norm_mul_add_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_add_mul_partials_f32;
     vk_pipeline pipeline_rms_norm_set_rows_f32_f32;
@@ -1566,6 +1607,11 @@ struct ggml_backend_vk_context {
     // Workaround for drivers moving VRAM contents off the GPU when idle
     std::promise<void> keepalive_stop;
     std::thread keepalive_thread;
+
+    // weight prefetch of the current graph, prefetch_product is empty if it has none
+    std::vector<int32_t> prefetch_product; // number of the product for each node, or -1
+    int32_t  prefetch_running = -1;
+    uint32_t prefetch_position = 0;
 
     size_t semaphore_idx, event_idx;
     ggml_vk_garbage_collector gc;
