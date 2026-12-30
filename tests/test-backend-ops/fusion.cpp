@@ -5185,6 +5185,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 
     test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0, 16, 4, 64, 512, 0, 1, 0, 1));
     test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0, 16, 4, 64, 512, 0, 1, 0, 2));
+    // rows that do not fill the last workgroup
+    test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0, 16, 4, 72, 512));
+    test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_IQ2_S, 16, 8, 34, 512, 0, 3));
     test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_F32, 4, 4, 64, 512, 2));
     for (ggml_type type : all_types) {
         // Three K-quant blocks exercise the odd block tail in both the routed and dense kernels.
