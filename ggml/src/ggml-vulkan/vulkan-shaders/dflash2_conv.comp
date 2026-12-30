@@ -1,0 +1,49 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer Hidden  { float hidden[];  };
+layout(binding = 1) readonly buffer Dynamic { float dynamic[]; };
+layout(binding = 2) readonly buffer Base    { float base[];    };
+layout(binding = 3) writeonly buffer Dst    { float dst[];     };
+
+layout(push_constant) uniform PushConstants {
+    uint hidden_size;
+    uint n_tokens;
+    uint block_size;
+    uint kernel_size;
+    uint group_size;
+    uint n_groups;
+    uint side;
+    uint nb01;
+    uint nb11;
+    uint nb21;
+    uint nb22;
+    uint dst_nb1;
+};
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    const uint t = gl_GlobalInvocationID.y;
+    if (c >= hidden_size || t >= n_tokens) {
+        return;
+    }
+
+    const uint pos = t % block_size;
+    const uint g = c / group_size;
+    const uint dyn_base = t * (nb11 / 4) + side * kernel_size * n_groups + g;
+    const uint base_off = side * (nb22 / 4) + c;
+    const uint base_stride = nb21 / 4;
+    const uint hid_stride = nb01 / 4;
+
+    float sum = 0.0;
+    const uint max_tap = min(kernel_size, pos + 1);
+    for (uint tap = 0; tap < max_tap; ++tap) {
+        const float w = base[base_off + tap * base_stride] + dynamic[dyn_base + tap * n_groups];
+        sum = fma(w, hidden[(t - tap) * hid_stride + c], sum);
+    }
+
+    dst[t * (dst_nb1 / 4) + c] = sum;
+}

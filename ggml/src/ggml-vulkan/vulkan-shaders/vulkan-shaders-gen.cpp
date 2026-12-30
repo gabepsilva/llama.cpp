@@ -1118,6 +1118,7 @@ void process_shaders() {
     string_to_spv("ssm_scan_f32", "ssm_scan_cm2.comp", {}, true, false, true);
 
     string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
+    string_to_spv("dflash2_conv_f32", "dflash2_conv.comp", {});
 
     string_to_spv("topk_moe_f32", "topk_moe.comp", {});
 

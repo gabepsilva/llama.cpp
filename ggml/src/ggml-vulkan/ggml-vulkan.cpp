@@ -5471,6 +5471,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_f32,           "ssm_conv_f32",           ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 0}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_silu_f32,      "ssm_conv_silu_f32",      ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 1}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_bias_silu_f32, "ssm_conv_bias_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 1, 1}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_dflash2_conv_f32,       "dflash2_conv_f32",       dflash2_conv_f32_len, dflash2_conv_f32_data, "main", 4, sizeof(vk_op_dflash2_conv_push_constants), {256, 1, 1}, {}, 1);
     // The MoE kernels (mul_mat_vec_moe.comp) are created on demand, see ggml_vk_moe_vec_pipeline.
     for (auto & moe : device->pipeline_moe_vec) {
         const vk_moe_vec_key & key = moe.first;
@@ -13776,6 +13777,11 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
             }
         }
         return nullptr;
+    case GGML_OP_DFLASH2_CONV:
+        if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_dflash2_conv_f32;
+        }
+        return nullptr;
     case GGML_OP_OPT_STEP_ADAMW:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
             return ctx->device->pipeline_opt_step_adamw_f32;
@@ -14369,6 +14375,11 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
             const uint32_t n_t = dst->ne[1];
             const uint32_t n_s = dst->ne[2];
             elements = { nr, n_t, n_s };
+        }
+        break;
+    case GGML_OP_DFLASH2_CONV:
+        {
+            elements = { (uint32_t)dst->ne[0], (uint32_t)dst->ne[1], 1 };
         }
         break;
     default:
@@ -15244,6 +15255,28 @@ void ggml_vk_ssm_conv(ggml_backend_vk_context * ctx, vk_context& subctx, const s
         (uint32_t)src0->ne[1],
         (uint32_t)dst->ne[1],
         (uint32_t)dst->ne[2],
+    });
+}
+
+void ggml_vk_dflash2_conv(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    ggml_tensor * dst = cgraph->nodes[node_idx];
+    const ggml_tensor * hidden  = dst->src[0];
+    const ggml_tensor * dynamic = dst->src[1];
+    const ggml_tensor * base    = dst->src[2];
+
+    const uint32_t hidden_size = (uint32_t)hidden->ne[0];
+    const uint32_t n_tokens    = (uint32_t)hidden->ne[1];
+    const uint32_t block_size  = (uint32_t)ggml_get_op_params_i32(dst, 0);
+    const uint32_t kernel_size = (uint32_t)ggml_get_op_params_i32(dst, 1);
+    const uint32_t group_size  = (uint32_t)ggml_get_op_params_i32(dst, 2);
+    const uint32_t side        = (uint32_t)ggml_get_op_params_i32(dst, 3);
+    const uint32_t n_groups    = hidden_size / group_size;
+
+    ggml_vk_op_f32<vk_op_dflash2_conv_push_constants>(ctx, subctx, hidden, dynamic, base, nullptr, dst, GGML_OP_DFLASH2_CONV, {
+        hidden_size, n_tokens, block_size, kernel_size, group_size, n_groups, side,
+        (uint32_t)hidden->nb[1], (uint32_t)dynamic->nb[1],
+        (uint32_t)base->nb[1], (uint32_t)base->nb[2],
+        (uint32_t)dst->nb[1],
     });
 }
 
@@ -17731,6 +17764,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
     case GGML_OP_SSM_CONV:
         ggml_vk_ssm_conv(ctx, compute_ctx, cgraph, node_idx);
+
+        break;
+
+    case GGML_OP_DFLASH2_CONV:
+        ggml_vk_dflash2_conv(ctx, compute_ctx, cgraph, node_idx);
 
         break;
 
@@ -22001,6 +22039,15 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_SSM_CONV:
             return op->src[0]->type == GGML_TYPE_F32;
+        case GGML_OP_DFLASH2_CONV:
+            return op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op->src[1]) &&
+                   ggml_is_contiguous(op->src[2]) &&
+                   ggml_is_contiguous(op);
         case GGML_OP_CONV_TRANSPOSE_1D:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_COL2IM_1D:

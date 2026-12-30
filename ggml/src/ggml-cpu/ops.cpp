@@ -10148,6 +10148,53 @@ void ggml_compute_forward_ssm_conv(
     }
 }
 
+void ggml_compute_forward_dflash2_conv(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * hidden  = dst->src[0];
+    const ggml_tensor * dynamic = dst->src[1];
+    const ggml_tensor * base    = dst->src[2];
+
+    const int64_t hidden_size = hidden->ne[0];
+    const int64_t n_tokens    = hidden->ne[1];
+    const int32_t block_size  = ggml_get_op_params_i32(dst, 0);
+    const int32_t kernel_size = ggml_get_op_params_i32(dst, 1);
+    const int32_t group_size  = ggml_get_op_params_i32(dst, 2);
+    const int32_t side        = ggml_get_op_params_i32(dst, 3);
+    const int64_t n_groups    = hidden_size / group_size;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const float * hid_data  = (const float *) hidden->data;
+    const float * dyn_data  = (const float *) dynamic->data;
+    const float * base_data = (const float *) base->data;
+    float       * dst_data  = (float *) dst->data;
+
+    const size_t nb01 = hidden->nb[1] / sizeof(float);
+    const size_t nb11 = dynamic->nb[1] / sizeof(float);
+    const size_t nb21 = base->nb[1] / sizeof(float);
+    const size_t nb22 = base->nb[2] / sizeof(float);
+    const size_t dnb1 = dst->nb[1] / sizeof(float);
+
+    for (int64_t t = ith; t < n_tokens; t += nth) {
+        const int64_t pos = t % block_size;
+        const int64_t max_tap = std::min<int64_t>(kernel_size, pos + 1);
+        float * out_row = dst_data + (size_t) t * dnb1;
+        const float * dyn_row = dyn_data + (size_t) t * nb11 + (size_t) side * kernel_size * n_groups;
+        for (int64_t c = 0; c < hidden_size; ++c) {
+            const int64_t g = c / group_size;
+            float sum = 0.0f;
+            for (int64_t tap = 0; tap < max_tap; ++tap) {
+                const float w = base_data[(size_t) side * nb22 + (size_t) tap * nb21 + (size_t) c]
+                              + dyn_row[(size_t) tap * n_groups + (size_t) g];
+                sum += w * hid_data[(size_t) (t - tap) * nb01 + (size_t) c];
+            }
+            out_row[c] = sum;
+        }
+    }
+}
+
 // ggml_compute_forward_ssm_scan
 
 static void ggml_compute_forward_ssm_scan_f32(

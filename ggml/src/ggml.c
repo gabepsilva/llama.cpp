@@ -1094,6 +1094,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "FLASH_ATTN_EXT",
     "FLASH_ATTN_BACK",
     "SSM_CONV",
+    "DFLASH2_CONV",
     "SSM_SCAN",
     "WIN_PART",
     "WIN_UNPART",
@@ -1130,7 +1131,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1211,6 +1212,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "flash_attn_ext(x)",
     "flash_attn_back(x)",
     "ssm_conv(x)",
+    "dflash2_conv(x)",
     "ssm_scan(x)",
     "win_part(x)",
     "win_unpart(x)",
@@ -1247,7 +1249,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5857,6 +5859,40 @@ struct ggml_tensor * ggml_ssm_conv(
     result->op     = GGML_OP_SSM_CONV;
     result->src[0] = sx;
     result->src[1] = c;
+
+    return result;
+}
+
+// ggml_dflash2_conv
+
+struct ggml_tensor * ggml_dflash2_conv(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * hidden,
+        struct ggml_tensor  * dynamic,
+        struct ggml_tensor  * base,
+        int32_t               block_size,
+        int32_t               kernel_size,
+        int32_t               group_size,
+        int32_t               side) {
+    GGML_ASSERT(hidden->type  == GGML_TYPE_F32);
+    GGML_ASSERT(dynamic->type == GGML_TYPE_F32);
+    GGML_ASSERT(base->type    == GGML_TYPE_F32);
+    GGML_ASSERT(block_size > 0 && kernel_size > 0 && group_size > 0);
+    GGML_ASSERT(side == 0 || side == 1);
+    GGML_ASSERT(hidden->ne[0] % group_size == 0);
+    GGML_ASSERT(hidden->ne[1] % block_size == 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden->ne[0], hidden->ne[1]);
+
+    result->op     = GGML_OP_DFLASH2_CONV;
+    result->src[0] = hidden;
+    result->src[1] = dynamic;
+    result->src[2] = base;
+
+    ggml_set_op_params_i32(result, 0, block_size);
+    ggml_set_op_params_i32(result, 1, kernel_size);
+    ggml_set_op_params_i32(result, 2, group_size);
+    ggml_set_op_params_i32(result, 3, side);
 
     return result;
 }

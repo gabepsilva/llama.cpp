@@ -958,6 +958,21 @@ struct vk_op_ssm_conv_push_constants {
     uint32_t nc, ncs, nr, n_t, n_s;
 };
 
+struct vk_op_dflash2_conv_push_constants {
+    uint32_t hidden_size;
+    uint32_t n_tokens;
+    uint32_t block_size;
+    uint32_t kernel_size;
+    uint32_t group_size;
+    uint32_t n_groups;
+    uint32_t side;
+    uint32_t nb01;
+    uint32_t nb11;
+    uint32_t nb21;
+    uint32_t nb22;
+    uint32_t dst_nb1;
+};
+
 struct vk_op_conv2d_push_constants {
     uint32_t Cout;
     uint32_t Cin;
