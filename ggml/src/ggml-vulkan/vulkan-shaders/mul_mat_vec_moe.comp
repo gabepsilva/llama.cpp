@@ -28,7 +28,9 @@ layout(constant_id = 5) const bool BIAS = false;
 layout(constant_id = 6) const bool DOWN_SUM = false;
 layout(constant_id = 7) const uint OP = 0;           // the GLU op (ggml_glu_op)
 layout(constant_id = 8) const uint KSPLIT = 1;       // gate+up: subgroups that split K for the same rows
+layout(constant_id = 9) const uint ROW_TILES = 1;    // down_sum: tiles of ROWS output rows per workgroup
 const uint MAX_ROWS = 2;                             // the most ROWS (see ggml_vk_moe_vec_config)
+const uint MAX_TILE_ROWS = 16;                       // the most ROW_TILES * ROWS
 const uint ROW_LANES = SG * KSPLIT;                  // the lanes that work on the same rows
 
 #include "unary_ops.glsl"
@@ -160,7 +162,7 @@ float wscale(const bool up, const int expert, const uint row) {
 #undef data_a_packed16
 #undef data_a
 
-shared float part_sh[NSG][MAX_ROWS];
+shared float part_sh[NSG][MAX_TILE_ROWS];
 
 void main() {
     const uint lane = gl_SubgroupInvocationID;
@@ -169,9 +171,9 @@ void main() {
         acc[i] = 0.0;
     }
     if (DOWN_SUM) {
-        // The workgroup computes ROWS output rows, with one subgroup per expert slot. The slots are summed in shared memory.
+        // The workgroup computes ROW_TILES * ROWS output rows, with one subgroup per expert slot.
         const uint e = gl_SubgroupID;
-        const uint r0 = gl_WorkGroupID.x * ROWS;
+        const uint r_base = gl_WorkGroupID.x * (ROW_TILES * ROWS);
         const uint tok = gl_WorkGroupID.y;
         const int expert = e < p.nei0 ? data_ids[tok * p.nbi1 + e] : -1;
 #ifdef NEEDS_INIT_IQ_SHMEM
@@ -181,30 +183,41 @@ void main() {
         // A skipped slot (expert -1) has a zero projection, which is still multiplied by its routing weight, as in the
         // graph.
         const float w = e < p.nei0 ? data_w[tok * p.nei0 + e] : 0.0;
-        float scale0[MAX_ROWS];
-        float bias0[MAX_ROWS];
-        [[unroll]] for (uint i = 0; i < ROWS; ++i) {
-            scale0[i] = expert >= 0 ? wscale(false, expert, r0 + i) : 0.0;
-            bias0[i] = expert >= 0 ? loadbias(false, expert, r0 + i) : 0.0;
-        }
-        if (expert >= 0) {
-            rows_dot(p.a_offset0 + uint(expert) * p.nb02 + r0 * (K / QUANT_K), (tok * p.nb12 + e * p.nb11) / 4, lane, acc);
-        }
-        [[unroll]] for (uint i = 0; i < ROWS; ++i) {
-            const float res = subgroupAdd(acc[i]);
-            if (lane == 0) {
-                part_sh[e][i] = (expert >= 0 ? res * scale0[i] + bias0[i] : 0.0) * w;
+        const uint a_exp = p.a_offset0 + uint(expert) * p.nb02;
+        const uint b_base = (tok * p.nb12 + e * p.nb11) / 4;
+        [[dont_unroll]] for (uint rt = 0; rt < ROW_TILES; ++rt) {
+            const uint r0 = r_base + rt * ROWS;
+            if (r0 >= p.M) {
+                break;
+            }
+            [[unroll]] for (uint i = 0; i < ROWS; ++i) {
+                acc[i] = 0.0;
+            }
+            float scale0[MAX_ROWS];
+            float bias0[MAX_ROWS];
+            [[unroll]] for (uint i = 0; i < ROWS; ++i) {
+                scale0[i] = expert >= 0 ? wscale(false, expert, r0 + i) : 0.0;
+                bias0[i] = expert >= 0 ? loadbias(false, expert, r0 + i) : 0.0;
+            }
+            if (expert >= 0) {
+                rows_dot(a_exp + r0 * (K / QUANT_K), b_base, lane, acc);
+            }
+            [[unroll]] for (uint i = 0; i < ROWS; ++i) {
+                const float res = subgroupAdd(acc[i]);
+                if (lane == 0) {
+                    part_sh[e][rt * ROWS + i] = (expert >= 0 ? res * scale0[i] + bias0[i] : 0.0) * w;
+                }
             }
         }
         barrier();
         const uint t = gl_LocalInvocationIndex;
-        if (t < ROWS) {
+        if (t < ROW_TILES * ROWS && r_base + t < p.M) {
             // Fuse the graph ADDs that sum the routing-weighted matvec outputs across expert slots.
             float sum = 0.0;
             [[unroll]] for (uint j = 0; j < NSG; ++j) {
                 sum += part_sh[j][t];
             }
-            data_d[tok * p.M + r0 + t] = sum;
+            data_d[tok * p.M + r_base + t] = sum;
         }
         return;
     }

@@ -2520,16 +2520,16 @@ const vk_compiled_shader & ggml_vk_cached_shader(size_t size, const char * data,
     return e->shader;
 }
 
-// The ROWS and NSG specialization constants of mul_mat_vec_moe.comp.
+// The ROWS, NSG and ROW_TILES specialization constants of mul_mat_vec_moe.comp.
 struct vk_moe_vec_config {
-    uint32_t rows, nsg;
+    uint32_t rows, nsg, row_tiles;
 };
 
 static vk_moe_vec_config ggml_vk_moe_vec_config(uint32_t sum_slots) {
     if (sum_slots > 0) {
-        return { 2, sum_slots };
+        return { 2, sum_slots, 8 };
     }
-    return { 1, 8 };
+    return { 1, 8, 1 };
 }
 
 // gate+up for a dense FFN (the shared expert) has too few rows to fill the GPU with one subgroup per row, so 4 subgroups split K, like the regular mat-vec's workgroup.
@@ -5496,7 +5496,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const uint32_t down_sum = key.sum_slots > 0 ? 1 : 0;
         const uint32_t glu = key.glu >= 0 ? (uint32_t)key.glu : 0;
         ggml_vk_create_pipeline2(device, moe.second, name, len, data, "main", 10, sizeof(vk_op_moe_vec_push_constants), {1, 1, 1},
-                                 {key.K, sg, c.nsg, sg * c.nsg, c.rows, key.bias ? 1u : 0u, down_sum, glu, key.ksplit},
+                                 {key.K, sg, c.nsg, sg * c.nsg, c.rows, key.bias ? 1u : 0u, down_sum, glu, key.ksplit, c.row_tiles},
                                  1, true, true, sg);
     }
 
@@ -11095,7 +11095,7 @@ static bool ggml_vk_moe_dispatch_fits(const vk_device & device, uint32_t sum_slo
     const uint64_t size = (uint64_t)device->subgroup_size * c.nsg;
     // gate+up has KSPLIT subgroups for every ROWS gate rows of an expert, and KSPLIT for the up rows. The sum has a workgroup for
     // every ROWS rows.
-    const uint64_t n_workgroups = sum_slots > 0 ? M / c.rows : CEIL_DIV(2 * ksplit * n_used * M / c.rows, (uint64_t)c.nsg);
+    const uint64_t n_workgroups = sum_slots > 0 ? CEIL_DIV(M, (uint64_t)(c.rows * c.row_tiles)) : CEIL_DIV(2 * ksplit * n_used * M / c.rows, (uint64_t)c.nsg);
     return M % c.rows == 0 &&
            size <= device->properties.limits.maxComputeWorkGroupInvocations &&
            size <= device->properties.limits.maxComputeWorkGroupSize[0] &&
@@ -11524,7 +11524,7 @@ static void ggml_vk_moe_down_sum(ggml_backend_vk_context * ctx, vk_context & sub
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         { b_buf, ggml_vk_tensor_subbuffer(ctx, ids), ggml_vk_tensor_subbuffer(ctx, dst), ggml_vk_tensor_subbuffer(ctx, w),
           a_buf, a_buf, bias_buf, b_buf, scale_buf, b_buf },
-        pc, { pc.M / c.rows, (uint32_t)ids->ne[1], 1 });
+        pc, { CEIL_DIV(pc.M, c.rows * c.row_tiles), (uint32_t)ids->ne[1], 1 });
 }
 
 // See ggml_vk_moe_gate_up_nodes.
