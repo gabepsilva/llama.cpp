@@ -2604,6 +2604,8 @@ static uint32_t ggml_vk_mmid_rows_max_rpe(ggml_type type) {
         case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
             return 64;
         default:             return 0;
     }
@@ -5209,6 +5211,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_IQ2_S], "mul_mat_id_rows_iq2_s_q8_1", mul_mat_id_rows_iq2_s_q8_1_len, mul_mat_id_rows_iq2_s_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
         ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_IQ2_XS], "mul_mat_id_rows_iq2_xs_q8_1", mul_mat_id_rows_iq2_xs_q8_1_len, mul_mat_id_rows_iq2_xs_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
         ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_IQ2_XXS], "mul_mat_id_rows_iq2_xxs_q8_1", mul_mat_id_rows_iq2_xxs_q8_1_len, mul_mat_id_rows_iq2_xxs_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_IQ1_S], "mul_mat_id_rows_iq1_s_q8_1", mul_mat_id_rows_iq1_s_q8_1_len, mul_mat_id_rows_iq1_s_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_IQ1_M], "mul_mat_id_rows_iq1_m_q8_1", mul_mat_id_rows_iq1_m_q8_1_len, mul_mat_id_rows_iq1_m_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
     }
 
     // comb holds a token's 4x4 matrix in one 16-lane slice of a subgroup, so it

@@ -12,9 +12,10 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_integer_dot_product : require
 
+#define NEEDS_IQ1S_GRID_GPU
 #include "types.glsl"
 
-#if defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_XXS)
+#if defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M)
 #define ROWS_IQ
 #endif
 
@@ -335,10 +336,22 @@ void compute_iter(const witer w, uint sb, uint g, uint nc, inout float acc[NC]) 
 #define NA 2
 #define P_B 8
 #define NB 2
+#elif defined(DATA_A_IQ1_S)
+#define P_WORDS 12      // qs 8, qh 4
+#define P_A 0
+#define NA 2
+#define P_B 8
+#define NB 1
+#elif defined(DATA_A_IQ1_M)
+#define P_WORDS 14      // qs 8, qh 4, scales 2 (no leading d)
+#define P_A 0
+#define NA 2
+#define P_B 8
+#define NB 1
 #endif
 
 // one scale per 16 weights, or one per 32
-#if defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
+#if defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ1_M)
 #define TWO_SCALES
 #endif
 
@@ -357,6 +370,21 @@ struct wblk {
     float d;
 };
 
+#if defined(DATA_A_IQ1_M)
+wblk load_wblk(uint ib) {
+    const uint base = ib * 14u;
+    wblk w;
+    [[unroll]] for (uint i = 0; i < 14; i++) {
+        w.p[i] = data_a[base + i];
+    }
+    const uint d_bits = bitfieldExtract(w.p[12], 12, 4) |
+                       (bitfieldExtract(w.p[12], 28, 4) << 4) |
+                       (bitfieldExtract(w.p[13], 12, 4) << 8) |
+                       (bitfieldExtract(w.p[13], 28, 4) << 12);
+    w.d = unpackHalf2x16(d_bits).x;
+    return w;
+}
+#else
 wblk load_wblk(uint ib) {
     // block ib starts at byte (4 * P_WORDS + 2) * ib = 4 * (P_WORDS * ib + ib / 2) + 2 * (ib & 1)
     const uint base = ib * P_WORDS + (ib >> 1);
@@ -373,6 +401,7 @@ wblk load_wblk(uint ib) {
     w.d = unpackHalf2x16(odd ? (raw[0] >> 16) : (raw[0] & 0xFFFFu)).x;
     return w;
 }
+#endif
 
 #if NB > 0
 #define SELECT_WORDS(G) { \
@@ -401,6 +430,8 @@ witer select_iter(const wblk w, uint g) {
 #elif defined(DATA_A_IQ2_S)
     r.qh = ((g < 2u) ? w.p[16] : w.p[17]) >> (16u * (g & 1u));
     r.sc = ((g < 2u) ? w.p[18] : w.p[19]) >> (16u * (g & 1u));
+#elif defined(DATA_A_IQ1_M)
+    r.sc = ((g < 2u) ? w.p[12] : w.p[13]) >> (16u * (g & 1u));
 #endif
     return r;
 }
@@ -434,6 +465,30 @@ void unpack_iq(const witer w, uint t, out int q[8], out vec2 A) {
         q[2u * l + 1u] = iq_signed(iq3xxs_grid[bitfieldExtract(qs, 8, 8)], s8 >> 4u);
     }
     A = vec2(w.d * (0.5f + float(aux >> 28)) * 0.5f);
+#elif defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M)
+    const uint qs = w.a[t];
+    const uint qh = (w.b[0] >> (16u * t)) & 0xFFFFu;
+    [[unroll]] for (uint l = 0; l < 4; l++) {
+#if defined(DATA_A_IQ1_S)
+        const uint hi = bitfieldExtract(qh, int(3u * l), 3);
+        const uint neg = bitfieldExtract(qh, 15, 1);
+#else
+        const uint hi = bitfieldExtract(qh, int(4u * l), 3);
+        const uint neg = bitfieldExtract(qh, int(4u * l + 3u), 1);
+#endif
+        const uint x = iq1s_grid_gpu[bitfieldExtract(qs, int(8u * l), 8) | (hi << 8u)];
+        const uint k = neg != 0u ? 0x07070707u : 0x09090909u;
+        const uint v0 = ((x << 3u) & 0x18181818u) + k;
+        const uint v1 = ((x >> 1u) & 0x18181818u) + k;
+        q[2u * l     ] = int(((v0 | 0x80808080u) - 0x10101010u) ^ 0x80808080u);
+        q[2u * l + 1u] = int(((v1 | 0x80808080u) - 0x10101010u) ^ 0x80808080u);
+    }
+#if defined(DATA_A_IQ1_S)
+    A = vec2(w.d * 0.125f * float(2u * bitfieldExtract(qh, 12, 3) + 1u));
+#else
+    A = w.d * 0.125f * vec2(float(2u * bitfieldExtract(w.sc, int(6u * t), 3) + 1u),
+                            float(2u * bitfieldExtract(w.sc, int(6u * t + 3u), 3) + 1u));
+#endif
 #else
     [[unroll]] for (uint l = 0; l < 4; l++) {
 #if defined(DATA_A_IQ2_XXS)
