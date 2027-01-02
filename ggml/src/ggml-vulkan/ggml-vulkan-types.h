@@ -865,6 +865,11 @@ struct vk_weight_prefetch {
     std::array<vk::CommandBuffer, slots> cmds;
     std::array<vk::Fence, slots> fences;
     std::array<bool, slots> submitted {};
+    std::array<uint64_t, slots> slot_seq {};
+    uint64_t next_seq = 1;
+    static constexpr uint32_t max_replay_slots = 1024;
+    static constexpr size_t replay_progress_base = 256 * (slots + 1);
+    std::vector<uint32_t> free_replay_slots;
     vk::ShaderModule shader;
     vk::PipelineLayout layout;
     vk::Pipeline pipeline;
@@ -1614,6 +1619,12 @@ struct vk_cached_graph {
 
     // buffer_destroy_count when the capture started; any destroy since then may have freed a buffer the capture uses
     uint64_t destroy_count_at_capture = 0;
+
+    std::vector<vk_prefetch_product> prefetch_products;
+    uint32_t prefetch_max_n = 0;
+    int32_t prefetch_progress_slot = -1;
+    int32_t prefetch_last_cmd_slot = -1;
+    uint64_t prefetch_last_seq = 0;
 };
 
 struct ggml_backend_vk_context {
@@ -1629,6 +1640,7 @@ struct ggml_backend_vk_context {
     std::vector<int32_t> prefetch_product; // number of the product for each node, or -1
     int32_t  prefetch_running = -1;
     uint32_t prefetch_position = 0;
+    size_t   prefetch_progress_offset = 0;
 
     size_t semaphore_idx, event_idx;
     ggml_vk_garbage_collector gc;
